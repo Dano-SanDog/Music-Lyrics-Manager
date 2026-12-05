@@ -1,0 +1,49 @@
+diff --git a/src/fetch_controller.py b/src/fetch_controller.py
+index 60ed73b..b43a43c 100644
+--- a/src/fetch_controller.py
++++ b/src/fetch_controller.py
+@@ -67,8 +67,10 @@ async def _try_fetcher(source_name: str, artist: str, song: str, timestamps: boo
+ 		return None
+ 
+ 	try:
+-		if source_name in ("lrcmux", "apple_music"):
++		if source_name == "apple_music":
+ 			return await fetcher.fetch(artist, song, timestamps=timestamps, word_level=word_level, syllabus=syllabus)
++		if source_name == "lrcmux":
++			return await fetcher.fetch(artist, song, timestamps=timestamps, word_level=word_level)
+ 		return await fetcher.fetch(artist, song, timestamps=timestamps)
+ 	except asyncio.CancelledError:
+ 		raise
+diff --git a/src/sources/lrcmux_fetcher.py b/src/sources/lrcmux_fetcher.py
+index e6b6983..e36c203 100644
+--- a/src/sources/lrcmux_fetcher.py
++++ b/src/sources/lrcmux_fetcher.py
+@@ -1,9 +1,8 @@
+ """
+ src/sources/lrcmux_fetcher.py
+ 
+-Fetches Musixmatch lyrics from the lrcmux API (https://api.lrcmux.dev).
+-Utilizes lrcmux's aggregate interface to retrieve high-quality, synchronized
+-lyrics from Musixmatch without requiring a developer/user token.
++Fetches lyrics from the lrcmux API (https://api.lrcmux.dev).
++Uses lrcmux's available providers without requiring a developer/user token.
+ 
+ Sync levels:
+   - timestamps=True, word_level=False (default) → requests line-level sync (level=line)
+@@ -27,7 +26,7 @@ class LrcmuxFetcher(BaseFetcher):
+ 
+     async def fetch(self, artist: str, song: str, timestamps: bool = False, word_level: bool = False):
+         """
+-        Fetch lyrics from lrcmux (targeting the musixmatch source).
++        Fetch lyrics from lrcmux.
+ 
+         Args:
+             artist:     Artist name
+@@ -52,7 +51,6 @@ class LrcmuxFetcher(BaseFetcher):
+         params: dict = {
+             "artist": artist,
+             "title": song,
+-            "sources": "musixmatch",
+             "format": "json",
+         }
+ 

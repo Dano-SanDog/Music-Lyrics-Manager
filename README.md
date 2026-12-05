@@ -1,6 +1,6 @@
 # Music Lyrics Manager
 
-A macOS tool that finds Apple Music tracks missing lyrics and can add matching lyrics from LRCLIB or local text files.
+A macOS tool that finds Apple Music tracks missing lyrics and can add reviewed lyrics from online sources or local text files.
 
 Only use lyrics you have permission to use. LRCLIB is a third-party online service; no paid AI service is needed.
 
@@ -9,11 +9,14 @@ Only use lyrics you have permission to use. LRCLIB is a third-party online servi
 - Running without `--apply` is a preview; it does not edit Apple Music.
 - `--apply` is required to write lyrics.
 - The tool checks each track again immediately before writing and skips it if lyrics are present or track details have changed.
-- The window can select missing-lyrics songs, albums, or the whole library. The original terminal commands remain limited to Robin Trower.
+- The window displays the whole Music library and searches only selected tracks without lyrics. The original terminal commands remain limited to Robin Trower file tracks.
 - It sets only the track's lyrics property through Apple Music. It does not edit playlists, ratings, artwork, or play counts.
 - Automatic LRCLIB matches must have the same title, artist and album (ignoring case), and a duration within two seconds. Instrumentals and records without plain lyrics are skipped.
 - Alternative versions can be searched and approved individually in the window. Their album and duration can differ, so review them carefully; approval does not write lyrics.
+- lyrics.ovh and Lyrica results do not independently verify the song's album or duration; they always require individual review.
 - Songs without a duration remain visible but are skipped because a safe match cannot be verified.
+- Music may reject or fail to retain lyric changes for some cloud-only or streaming tracks; these are reported rather than marked as updated.
+- Tracks whose lyric status Music cannot read are shown as unavailable and are not searched or written.
 - Local files are matched by artist and title. Ambiguous matches are skipped rather than guessed.
 - Runs are recorded in `music_lyrics.log`.
 
@@ -25,13 +28,34 @@ Only use lyrics you have permission to use. LRCLIB is a third-party online servi
    python gui.py
    ```
 
-2. Click **Load Library**. Only songs without lyrics appear, grouped by album artist and album.
+2. Click **Load Library**. Music's tracks appear, grouped by album artist and album, with a lyrics-status column. Metadata is loaded in batches, while each track's identity and lyrics are checked individually. If Music returns an inconsistent library or the library changes during loading, the load fails rather than showing potentially mismatched tracks; try loading again.
 3. Expand an artist or album and click songs or albums, or click **Select Entire Library**. Hold the Command key to select multiple items.
-4. Click **Preview Lyrics**. This sends the selected songs' titles, artists, albums and durations to LRCLIB, but does not change Music.
-5. To look for a different version of a skipped song, select its result row and click **Find Alternatives for Selected Song**. The search omits parenthesized text and common version suffixes such as `- Live` or `Long Version`. Select a candidate to inspect its lyrics, and approve it only if its title, artist, album, duration and lyrics look right. Live and alternate versions can have different lyrics. Repeat for other songs as needed.
+4. Click **Preview Lyrics**. Only selected songs missing lyrics are searched; songs with existing or unavailable lyrics are skipped. This sends the searched songs' titles, artists, albums and durations to LRCLIB, but does not change Music.
+5. To look for a different version of a skipped song, select its result row, choose a source beside **Find Alternatives for Selected Song**, and click the button. The search omits parenthesized text and common version suffixes such as `- Live` or `Long Version`. Review each candidate's lyrics carefully before approving. Live and alternate versions can have different lyrics. Repeat for other songs as needed.
 6. Review the results. After backing up your Music library and files, click **Add Previewed Lyrics** and confirm. Only exact matches and alternatives you individually approved from that preview are applied. If you change the library selection, preview again.
 
-Alternative searches use LRCLIB, not another provider. LRCLIB returns at most 20 search results, so an unavailable result is not proof that no other version exists. The **Stop** button stops a preview or update after the current song; songs already updated remain changed. The window only scans Music's file tracks; cloud-only and streaming tracks are not included. It may take time to scan large libraries.
+**Sources:** LRCLIB returns at most 20 search results. lyrics.ovh and Lyrica return an unverified possible match, rather than reliable album and duration metadata. Lyrica runs locally and searches Lrcmux, YouTube Music, NetEase and Megalobiz; LyricsGenius and Genius are not used in Lyrica searches. Lyrica may cache searches and results locally. The lyrics.ovh service chooses its own upstream sources. When using Wikisource, open its search, find and check the correct work and its rights, then paste the text into the review window.
+
+Searches send song titles and artists to the selected service and its upstream providers. Only use lyrics you have permission to use; free software and free API access do not grant rights to the lyrics. The **Stop** button stops a preview or update after the current song; songs already updated remain changed. It may take several minutes to scan a large library.
+
+### Set up Lyrica on another Mac
+
+Lyrica is installed separately under `~/Library/Application Support/Music Lyrics Manager/Lyrica`. The app starts it on a local-only port when needed and stops it on exit. To install the tested revision without LyricsGenius:
+
+```bash
+APP_DIR="$(pwd)"
+mkdir -p "$HOME/Library/Application Support/Music Lyrics Manager"
+cd "$HOME/Library/Application Support/Music Lyrics Manager"
+git clone https://github.com/Wilooper/Lyrica.git
+cd Lyrica
+git checkout --detach 1503e0008c804a31f8db8f3a7b9197c74f1cd609
+git apply "$APP_DIR/lyrica-lrcmux.patch"
+python3 -m venv .venv
+sed '/^lyricsgenius==/d' requirements.txt > requirements-no-lyricsgenius.txt
+.venv/bin/python -m pip install -r requirements-no-lyricsgenius.txt
+```
+
+Startup errors are recorded in `music-lyrics-manager.log` inside the Lyrica folder.
 
 ## Search LRCLIB
 

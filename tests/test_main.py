@@ -10,11 +10,14 @@ from unittest.mock import patch
 
 from main import (
     FIELD_SEPARATOR,
+    LyricaServer,
+    READ_LIBRARY_TRACKS_SCRIPT,
     READ_MISSING_TRACKS_SCRIPT,
     RECORD_SEPARATOR,
     AppleScriptError,
     RateLimitError,
     Track,
+    fetch_external_alternative,
     fetch_lrclib_lyrics,
     find_lrclib_alternatives,
     find_local_lyrics,
@@ -37,9 +40,51 @@ class ParseTracksTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unexpected format"):
             parse_tracks("AB12\x1fSong")
 
+    def test_parses_all_library_tracks_and_unavailable_lyrics(self) -> None:
+        rows = [
+            ("1", "Song", "Artist", "Album", "240", "", "present", ""),
+            ("2", "Other", "Artist", "Album", "", "", "unavailable", "Cannot read lyrics"),
+        ]
+        raw = RECORD_SEPARATOR.join(FIELD_SEPARATOR.join(row) for row in rows) + RECORD_SEPARATOR
+        tracks = parse_tracks(raw, include_lyrics_state=True)
+        self.assertEqual([track.lyrics_state for track in tracks], ["present", "unavailable"])
+        self.assertEqual(tracks[1].lyrics_error, "Cannot read lyrics")
+        self.assertIsNone(tracks[1].duration)
+        bad = FIELD_SEPARATOR.join(("1", "Song", "Artist", "Album", "240", "", "other", ""))
+        with self.assertRaisesRegex(AppleScriptError, "invalid lyrics status"):
+            parse_tracks(bad, include_lyrics_state=True)
+
     def test_missing_duration_is_kept_as_unknown(self) -> None:
         raw = FIELD_SEPARATOR.join(("AB12", "Song", "Artist", "Album", "", "")) + RECORD_SEPARATOR
         self.assertEqual(parse_tracks(raw), [Track("AB12", "Song", "Artist", "Album", None)])
+
+    def test_library_scan_rejects_missing_or_duplicate_ids(self) -> None:
+        row = FIELD_SEPARATOR.join(("AB12", "Song", "Artist", "Album", "240", "", "missing", ""))
+        for raw in (row + RECORD_SEPARATOR + row, FIELD_SEPARATOR.join(("", "Song", "Artist", "Album", "", "", "missing", ""))):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(AppleScriptError, "missing or duplicate track IDs"):
+                    parse_tracks(raw, include_lyrics_state=True)
+
+    @unittest.skipUnless(sys.platform == "darwin", "AppleScript requires macOS")
+    def test_library_batch_rejects_incomplete_property_arrays(self) -> None:
+        handler = READ_LIBRARY_TRACKS_SCRIPT.split("on checkLibraryBatch(", 1)[1].split("end checkLibraryBatch", 1)[0]
+        script = (
+            'on run\n'
+            'my checkLibraryBatch(2, {{1, 2}, {"a", "b"}})\n'
+            'try\n'
+            'my checkLibraryBatch(2, {{1, 2}, {"a"}})\n'
+            'on error errorMessage\n'
+            'if errorMessage contains "incomplete library" then return "ok"\n'
+            'error errorMessage\n'
+            'end try\n'
+            'error "incomplete batch was accepted"\n'
+            'end run\n'
+            'on checkLibraryBatch(' + handler + 'end checkLibraryBatch\n'
+        )
+        result = subprocess.run(
+            ["/usr/bin/osascript", "-"], input=script, capture_output=True, text=True, check=True
+        )
+        self.assertEqual(result.stdout.strip(), "ok")
 
     @unittest.skipUnless(sys.platform == "darwin", "AppleScript requires macOS")
     def test_duration_handler_accepts_missing_and_numeric_values(self) -> None:
@@ -235,6 +280,80 @@ class AlternativeSearchTests(unittest.TestCase):
         with patch("main.urllib.request.urlopen", return_value=io.BytesIO(b"{}")):
             with self.assertRaisesRegex(RuntimeError, "invalid search response"):
                 find_lrclib_alternatives(self.track)
+
+    def test_external_results_are_unverified_and_require_review(self) -> None:
+        cases = [
+            ("lyrics.ovh", {"lyrics": "Example"}, "lyrics.ovh"),
+            ("Lyrica", {"status": "success", "data": {"source": "youtube_music", "lyrics": "Example"}}, "Lyrica / youtube_music"),
+        ]
+        for source, payload, expected_source in cases:
+            with self.subTest(source=source), \
+                 patch("main.urllib.request.urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as request:
+                results = fetch_external_alternative(self.track, source, 12345)
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0].lyrics, "Example")
+                self.assertEqual(results[0].source, expected_source)
+                self.assertIsNone(results[0].duration)
+                self.assertEqual(results[0].album, "Unknown")
+                url = request.call_args.args[0].full_url
+                if source == "Lyrica":
+                    self.assertIn("pass=true", url)
+                    self.assertIn("fast=true", url)
+                    self.assertNotIn("genius", url)
+                else:
+                    self.assertIn("/Artist/Song", url)
+
+    def test_external_errors_do_not_become_matches(self) -> None:
+        with patch("main.urllib.request.urlopen", return_value=io.BytesIO(
+            b'{"status":"error","error":{"message":"No lyrics found"}}'
+        )):
+            self.assertEqual(fetch_external_alternative(self.track, "Lyrica", 12345), [])
+        with patch("main.urllib.request.urlopen", return_value=io.BytesIO(
+            b'{"status":"success","data":{"source":"genius","lyrics":"Example"}}'
+        )):
+            with self.assertRaisesRegex(RuntimeError, "unexpected provider"):
+                fetch_external_alternative(self.track, "Lyrica", 12345)
+        with patch("main.urllib.request.urlopen", return_value=io.BytesIO(b'{"lyrics":null}')):
+            with self.assertRaisesRegex(RuntimeError, "invalid or empty"):
+                fetch_external_alternative(self.track, "lyrics.ovh")
+        error = urllib.error.HTTPError("https://example.invalid", 404, "Not Found", {}, None)
+        with patch("main.urllib.request.urlopen", side_effect=error):
+            self.assertEqual(fetch_external_alternative(self.track, "lyrics.ovh"), [])
+
+    @unittest.skipUnless(
+        (LyricaServer().home / ".venv/bin/python").is_file(), "Local Lyrica is not installed"
+    )
+    def test_installed_lyrica_dispatches_lrcmux_without_obsolete_filter(self) -> None:
+        script = """
+import asyncio
+from unittest.mock import patch
+from src.fetch_controller import _try_fetcher
+
+class Response:
+    status_code = 200
+    def json(self):
+        return {"lines": [{"text": "Synthetic example"}], "track": {}, "meta": {}}
+
+class Client:
+    def __init__(self, **kwargs): pass
+    async def __aenter__(self): return self
+    async def __aexit__(self, *args): pass
+    async def get(self, url, params):
+        assert "sources" not in params, params
+        return Response()
+
+async def check():
+    with patch("src.sources.lrcmux_fetcher.httpx.AsyncClient", Client):
+        result = await _try_fetcher("lrcmux", "Example Artist", "Example Song", False)
+        assert result and result["lyrics"] == "Synthetic example", result
+asyncio.run(check())
+"""
+        home = LyricaServer().home
+        result = subprocess.run(
+            [str(home / ".venv/bin/python"), "-c", script],
+            cwd=home, capture_output=True, text=True, timeout=20, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

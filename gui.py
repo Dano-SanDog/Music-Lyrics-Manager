@@ -4,6 +4,8 @@ import logging
 import queue
 import threading
 import tkinter as tk
+import urllib.parse
+import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from tkinter import messagebox, ttk
@@ -13,13 +15,16 @@ from main import (
     Alternative,
     AppleScriptError,
     LyricsServiceError,
+    LyricaServer,
     RateLimitError,
     Track,
     configure_logging,
     fetch_lrclib_lyrics,
+    fetch_external_alternative,
     find_lrclib_alternatives,
-    scan_missing_tracks,
+    scan_library_tracks,
     set_lyrics_if_empty,
+    simplified_title,
 )
 
 
@@ -63,15 +68,16 @@ class LyricsWindow:
         self.future: Future[WorkResult] | None = None
         self.operation = ""
         self.review_index: int | None = None
+        self.lyrica_server = LyricaServer()
         self.cancel_event = threading.Event()
         self.busy = False
 
         frame = ttk.Frame(root, padding=12)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="Select songs or albums missing lyrics", font=("", 16, "bold")).pack(anchor="w")
+        ttk.Label(frame, text="Select songs or albums", font=("", 16, "bold")).pack(anchor="w")
         ttk.Label(
             frame,
-            text="Expand an artist or album to select it. Hold Command to select multiple items.",
+            text="All library tracks are shown. Songs with lyrics are never overwritten.",
         ).pack(anchor="w", pady=(4, 0))
         ttk.Label(
             frame,
@@ -102,13 +108,15 @@ class LyricsWindow:
         panes.add(result_frame, weight=2)
 
         ttk.Label(library_frame, text="Library: artists, albums and songs without lyrics").pack(anchor="w")
-        self.tree = ttk.Treeview(library_frame, columns=("artist", "album"), selectmode="extended")
+        self.tree = ttk.Treeview(library_frame, columns=("artist", "album", "lyrics"), selectmode="extended")
         self.tree.heading("#0", text="Artist / Album / Song")
         self.tree.heading("artist", text="Song artist")
         self.tree.heading("album", text="Album")
+        self.tree.heading("lyrics", text="Lyrics")
         self.tree.column("#0", width=400)
         self.tree.column("artist", width=200)
         self.tree.column("album", width=250)
+        self.tree.column("lyrics", width=120)
         library_scroll = ttk.Scrollbar(library_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=library_scroll.set)
         library_scroll.pack(side="right", fill="y")
@@ -118,6 +126,12 @@ class LyricsWindow:
         results_header = ttk.Frame(result_frame)
         results_header.pack(fill="x", pady=(8, 0))
         ttk.Label(results_header, text="Preview / results").pack(side="left")
+        self.source = tk.StringVar(value="LRCLIB")
+        self.source_selector = ttk.Combobox(
+            results_header, textvariable=self.source, state="readonly", width=12,
+            values=("LRCLIB", "lyrics.ovh", "Lyrica", "Wikisource"),
+        )
+        self.source_selector.pack(side="right", padx=6)
         self.review_button = ttk.Button(
             results_header, text="Find Alternatives for Selected Song", command=self.start_alternatives
         )
@@ -158,6 +172,7 @@ class LyricsWindow:
             and self.preview[int(selected[0])].lyrics is None
         )
         self.review_button.configure(state="normal" if can_review else "disabled")
+        self.source_selector.configure(state="disabled" if self.busy else "readonly")
 
     def clear_preview(self) -> None:
         self.preview = []
@@ -186,8 +201,8 @@ class LyricsWindow:
 
     def load_library(self) -> None:
         self.clear_preview()
-        self.status.set("Loading songs from Music. This may take a while for a large library...")
-        self.start_worker("load", lambda: WorkResult(tracks=scan_missing_tracks("")))
+        self.status.set("Loading all tracks from Music. Large libraries may take several minutes...")
+        self.start_worker("load", lambda: WorkResult(tracks=scan_library_tracks()))
 
     def populate_library(self, tracks: list[Track]) -> None:
         self.tracks = sorted(
@@ -217,24 +232,39 @@ class LyricsWindow:
                 albums[album_key] = album_node
                 self.node_tracks[album_node] = set()
             album_node = albums[album_key]
+            lyrics_label = {"missing": "Missing", "present": "Already present", "unavailable": "Unavailable"}[
+                track.lyrics_state
+            ]
             song_node = self.tree.insert(
-                album_node, "end", text=track.title or "(Untitled)", values=(track.artist, track.album)
+                album_node, "end", text=track.title or "(Untitled)", values=(track.artist, track.album, lyrics_label)
             )
             self.node_tracks[song_node] = {track.persistent_id}
             self.node_tracks[album_node].add(track.persistent_id)
             self.node_tracks[artist_node].add(track.persistent_id)
-        self.status.set(f"Found {len(tracks)} songs without lyrics. Choose songs, albums, or the entire library.")
+        missing = sum(track.lyrics_state == "missing" for track in tracks)
+        unavailable = sum(track.lyrics_state == "unavailable" for track in tracks)
+        self.status.set(f"Loaded {len(tracks)} tracks: {missing} missing lyrics, {unavailable} unavailable.")
 
     def select_all(self) -> None:
         self.tree.selection_set(self.tree.get_children())
 
     def start_preview(self) -> None:
-        tracks = tracks_for_selection(self.tracks, self.node_tracks, self.tree.selection())
-        if not tracks:
+        selected = tracks_for_selection(self.tracks, self.node_tracks, self.tree.selection())
+        if not selected:
             messagebox.showinfo("No songs selected", "Select songs or albums first.")
             return
+        tracks = [track for track in selected if track.lyrics_state == "missing"]
+        if not tracks:
+            messagebox.showinfo(
+                "No songs need lyrics",
+                "The selected songs already have lyrics or their lyrics status is unavailable.",
+            )
+            return
         self.clear_preview()
-        self.status.set(f"Searching LRCLIB for {len(tracks)} selected songs. Please wait...")
+        self.status.set(
+            f"Searching LRCLIB for {len(tracks)} songs missing lyrics; "
+            f"{len(selected) - len(tracks)} selected songs skipped."
+        )
 
         def preview_tracks() -> WorkResult:
             results: list[Preview] = []
@@ -275,13 +305,21 @@ class LyricsWindow:
         if index >= len(self.preview) or self.preview[index].lyrics is not None:
             return
         track = self.preview[index].track
+        source = self.source.get()
+        if source == "Wikisource":
+            self.show_wikisource_review(index)
+            return
         self.review_index = index
-        self.status.set(f"Looking for alternatives: {track.artist} - {track.title}")
+        self.status.set(f"Searching {source}: {track.artist} - {track.title}")
 
         def find_alternatives() -> WorkResult:
             if self.cancel_event.wait(0.5):
                 return WorkResult(cancelled=True)
-            alternatives = find_lrclib_alternatives(track)
+            if source == "LRCLIB":
+                alternatives = find_lrclib_alternatives(track)
+            else:
+                port = self.lyrica_server.start() if source == "Lyrica" else None
+                alternatives = fetch_external_alternative(track, source, port)
             if self.cancel_event.is_set():
                 return WorkResult(cancelled=True)
             return WorkResult(alternatives=alternatives)
@@ -291,7 +329,7 @@ class LyricsWindow:
     def show_alternatives(self, index: int, alternatives: list[Alternative]) -> None:
         track = self.preview[index].track
         if not alternatives:
-            self.status.set(f"No alternatives found for {track.artist} - {track.title}.")
+            self.status.set(f"No alternatives returned for {track.artist} - {track.title}; the source may be unavailable.")
             return
 
         dialog = tk.Toplevel(self.root)
@@ -308,7 +346,11 @@ class LyricsWindow:
         ).pack(anchor="w")
         ttk.Label(
             frame,
-            text="Versions can have different lyrics. Compare the title, album and duration before approving.",
+            text=(
+                "Versions can have different lyrics. Title and artist shown are search terms, not verified metadata."
+                if alternatives[0].source != "LRCLIB"
+                else "Versions can have different lyrics. Compare the title, album and duration before approving."
+            ),
             wraplength=850,
         ).pack(anchor="w", pady=6)
         candidates = ttk.Treeview(
@@ -316,7 +358,7 @@ class LyricsWindow:
         )
         for column, heading, width in (
             ("title", "Title", 230), ("artist", "Artist", 160), ("album", "Album", 240),
-            ("duration", "Seconds", 80), ("id", "LRCLIB ID", 80),
+            ("duration", "Seconds", 80), ("id", "Source", 100),
         ):
             candidates.heading(column, text=heading)
             candidates.column(column, width=width)
@@ -326,7 +368,9 @@ class LyricsWindow:
         candidates.pack(fill="both", expand=True)
         for candidate_index, candidate in enumerate(alternatives):
             candidates.insert("", "end", iid=str(candidate_index), values=(
-                candidate.title, candidate.artist, candidate.album, f"{candidate.duration:g}", candidate.record_id
+                candidate.title, candidate.artist, candidate.album,
+                f"{candidate.duration:g}" if candidate.duration is not None else "Unknown",
+                f"{candidate.source} {candidate.record_id}" if candidate.record_id is not None else candidate.source,
             ))
 
         ttk.Label(frame, text="Lyrics for the selected candidate:").pack(anchor="w", pady=(8, 0))
@@ -351,10 +395,11 @@ class LyricsWindow:
             candidate = alternatives[int(selection[0])]
             self.preview[index] = Preview(
                 track, candidate.lyrics,
-                f"Approved alternative: {candidate.title} ({candidate.album}, {candidate.duration:g}s; ID {candidate.record_id})",
+                f"Approved alternative: {candidate.title} ({candidate.source})",
             )
             logging.info(
-                "Approved LRCLIB alternative %s for %s - %s", candidate.record_id, track.artist, track.title
+                "Approved %s alternative %s for %s - %s",
+                candidate.source, candidate.record_id, track.artist, track.title
             )
             dialog.destroy()
             self.show_results(self.preview)
@@ -365,6 +410,56 @@ class LyricsWindow:
         actions.pack(fill="x", pady=(8, 0))
         ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
         ttk.Button(actions, text="Use Selected Match", command=approve).pack(side="right", padx=8)
+
+    def show_wikisource_review(self, index: int) -> None:
+        track = self.preview[index].track
+        if track.duration is None or not 1 <= track.duration <= 3600:
+            messagebox.showerror("Cannot use lyrics", "This song needs a valid duration in Music.")
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Review Wikisource")
+        dialog.geometry("800x500")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=f"Your song: {track.artist} — {track.title}", wraplength=750).pack(anchor="w")
+        ttk.Label(
+            frame,
+            text="Open Wikisource, find the correct song, check its rights, and paste the lyrics below.",
+            wraplength=750,
+        ).pack(anchor="w", pady=6)
+        query = urllib.parse.urlencode({"search": simplified_title(track.title), "title": "Special:Search"})
+
+        def open_search() -> None:
+            try:
+                opened = webbrowser.open(f"https://en.wikisource.org/w/index.php?{query}")
+            except (webbrowser.Error, OSError) as error:
+                messagebox.showerror("Browser unavailable", f"Could not open Wikisource: {error}", parent=dialog)
+                return
+            if not opened:
+                messagebox.showerror("Browser unavailable", "Could not open Wikisource.", parent=dialog)
+
+        ttk.Button(frame, text="Open Wikisource Search", command=open_search).pack(anchor="w")
+        lyrics = tk.Text(frame, wrap="word")
+        lyrics.pack(fill="both", expand=True, pady=8)
+
+        def approve() -> None:
+            text = lyrics.get("1.0", "end-1c")
+            if not text.strip() or "\x00" in text:
+                messagebox.showerror("No lyrics", "Paste valid lyrics before approving.", parent=dialog)
+                return
+            self.preview[index] = Preview(track, text, "Approved alternative: Wikisource (manual)")
+            logging.info("Approved manual Wikisource lyrics for %s - %s", track.artist, track.title)
+            dialog.destroy()
+            self.show_results(self.preview)
+            self.status.set("Alternative approved for preview. No lyrics have been changed.")
+            self.update_buttons()
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x")
+        ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
+        ttk.Button(actions, text="Use These Lyrics", command=approve).pack(side="right", padx=8)
 
     def start_apply(self) -> None:
         matches = [item for item in self.preview if item.lyrics is not None]
@@ -391,7 +486,7 @@ class LyricsWindow:
                     status = f"Error: {error}"
                     logging.error("Update failed for %s - %s: %s", item.track.artist, item.track.title, error)
                 else:
-                    status = result
+                    status = "Not saved by Music" if result == "NOT_SAVED" else result
                     logging.info("%s: %s - %s", result, item.track.artist, item.track.title)
                 results.append(Preview(item.track, None, status))
                 self.progress.put(f"Adding lyrics: {index + 1} of {len(matches)} songs")
@@ -460,6 +555,7 @@ class LyricsWindow:
             messagebox.showinfo("Please wait", "An operation is still running. Wait for it to finish before closing.")
             return
         self.executor.shutdown(wait=False)
+        self.lyrica_server.stop()
         self.root.destroy()
 
 

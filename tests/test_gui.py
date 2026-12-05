@@ -78,10 +78,10 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(str(self.window.apply_button["state"]), "disabled")
 
     def test_select_entire_library_and_load_scope(self) -> None:
-        with patch("gui.scan_missing_tracks", return_value=self.tracks) as scan:
+        with patch("gui.scan_library_tracks", return_value=self.tracks) as scan:
             self.window.load_library()
             self.finish_operation()
-            scan.assert_called_once_with("")
+            scan.assert_called_once_with()
         self.window.select_all()
         self.root.update()
         selected = tracks_for_selection(
@@ -104,6 +104,39 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, 1)
         self.assertEqual(self.window.preview, [])
         self.assertEqual(str(self.window.apply_button["state"]), "disabled")
+
+    def test_library_displays_all_tracks_but_previews_only_missing_lyrics(self) -> None:
+        tracks = [
+            self.tracks[0],
+            Track("2", "Song 2", "Artist", "Other Album", 210, "Album Artist", "present"),
+            Track("3", "Song 3", "Artist", "Other Album", 220, "Album Artist", "unavailable", "Not readable"),
+        ]
+        self.window.populate_library(tracks)
+        self.window.select_all()
+        self.root.update()
+        self.assertIn("Loaded 3 tracks: 1 missing lyrics, 1 unavailable", self.window.status.get())
+        with patch("gui.fetch_lrclib_lyrics", return_value=("Example text", "matched")) as fetch:
+            self.window.start_preview()
+            self.finish_operation()
+            fetch.assert_called_once_with(tracks[0])
+        self.assertEqual(len(self.window.preview), 1)
+
+    def test_write_not_retained_by_music_is_not_reported_as_updated(self) -> None:
+        self.window.populate_library(self.tracks)
+        artist_node = self.window.tree.get_children()[0]
+        album_node = self.window.tree.get_children(artist_node)[0]
+        self.window.tree.selection_set(album_node)
+        self.root.update()
+        with patch("gui.fetch_lrclib_lyrics", return_value=("Example text", "matched")), \
+             patch("gui.set_lyrics_if_empty", return_value="NOT_SAVED"), \
+             patch("gui.messagebox.askyesno", return_value=True):
+            self.window.start_preview()
+            self.finish_operation()
+            self.window.start_apply()
+            self.finish_operation()
+        self.assertIn("0 songs updated", self.window.status.get())
+        values = self.window.results.item(self.window.results.get_children()[0], "values")
+        self.assertEqual(values[3], "Not saved by Music")
 
     def test_rate_limit_displays_error_and_cannot_apply(self) -> None:
         self.window.populate_library(self.tracks)
@@ -166,6 +199,78 @@ class WindowTests(unittest.TestCase):
             write.assert_called_once_with(self.tracks[0], "Example", target_artist="")
             self.assertEqual(self.window.preview, [])
             self.assertEqual(str(self.window.apply_button["state"]), "disabled")
+
+    def test_external_source_does_not_approve_or_write_automatically(self) -> None:
+        self.root.deiconify()
+        self.window.populate_library(self.tracks)
+        self.window.select_all()
+        self.root.update()
+        candidate = Alternative(None, "Song 1", "Artist", "Unknown", None, "Example", "lyrics.ovh")
+        with patch("gui.fetch_lrclib_lyrics", return_value=(None, "no LRCLIB match")), \
+             patch("gui.fetch_external_alternative", return_value=[candidate]) as fetch, \
+             patch("gui.set_lyrics_if_empty") as write:
+            self.window.start_preview()
+            self.finish_operation()
+            self.window.results.selection_set("0")
+            self.root.update()
+            self.window.source.set("lyrics.ovh")
+            self.window.start_alternatives()
+            self.finish_operation()
+            fetch.assert_called_once_with(self.tracks[0], "lyrics.ovh", None)
+            self.assertIsNone(self.window.preview[0].lyrics)
+            write.assert_not_called()
+            dialog = next(child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel))
+            dialog.destroy()
+            self.assertIsNone(self.window.preview[0].lyrics)
+
+    def test_wikisource_paste_requires_approval_and_never_writes_directly(self) -> None:
+        self.root.deiconify()
+        self.window.populate_library(self.tracks)
+        self.window.select_all()
+        self.root.update()
+        with patch("gui.fetch_lrclib_lyrics", return_value=(None, "no LRCLIB match")), \
+             patch("gui.webbrowser.open", return_value=True) as browser, \
+             patch("gui.set_lyrics_if_empty") as write:
+            self.window.start_preview()
+            self.finish_operation()
+            self.window.results.selection_set("0")
+            self.root.update()
+            self.window.source.set("Wikisource")
+            self.window.start_alternatives()
+            dialog = next(child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel))
+            frame = dialog.winfo_children()[0]
+            search = next(child for child in frame.winfo_children()
+                          if isinstance(child, ttk.Button) and child["text"] == "Open Wikisource Search")
+            search.invoke()
+            self.assertIn("en.wikisource.org", browser.call_args.args[0])
+            lyrics = next(child for child in frame.winfo_children() if isinstance(child, tk.Text))
+            lyrics.insert("1.0", "Example")
+            self.assertIsNone(self.window.preview[0].lyrics)
+            write.assert_not_called()
+            actions = frame.winfo_children()[-1]
+            approve = next(child for child in actions.winfo_children() if child["text"] == "Use These Lyrics")
+            approve.invoke()
+            self.assertEqual(self.window.preview[0].lyrics, "Example")
+            write.assert_not_called()
+
+    def test_lyrica_search_uses_local_server(self) -> None:
+        self.root.deiconify()
+        self.window.populate_library(self.tracks)
+        self.window.select_all()
+        self.root.update()
+        with patch("gui.fetch_lrclib_lyrics", return_value=(None, "no LRCLIB match")), \
+             patch.object(self.window.lyrica_server, "start", return_value=12345) as start, \
+             patch("gui.fetch_external_alternative", return_value=[]) as fetch:
+            self.window.start_preview()
+            self.finish_operation()
+            self.window.results.selection_set("0")
+            self.root.update()
+            self.window.source.set("Lyrica")
+            self.window.start_alternatives()
+            self.finish_operation()
+            start.assert_called_once()
+            fetch.assert_called_once_with(self.tracks[0], "Lyrica", 12345)
+            self.assertIsNone(self.window.preview[0].lyrics)
 
 
 if __name__ == "__main__":
