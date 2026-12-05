@@ -1,0 +1,121 @@
+import time
+import tkinter as tk
+import unittest
+from unittest.mock import patch
+
+from gui import LyricsWindow, tracks_for_selection
+from main import RateLimitError, Track
+
+
+class SelectionTests(unittest.TestCase):
+    def test_selects_songs_from_overlapping_album_and_song_nodes_once(self) -> None:
+        tracks = [
+            Track("1", "Song 1", "Artist", "Album", 200),
+            Track("2", "Song 2", "Artist", "Album", 210),
+            Track("3", "Other", "Artist", "Other Album", 220),
+        ]
+        nodes = {"album": {"1", "2"}, "song": {"1"}, "other": {"3"}}
+        self.assertEqual(tracks_for_selection(tracks, nodes, ("album", "song")), tracks[:2])
+
+
+class WindowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.window = LyricsWindow(self.root)
+        self.tracks = [
+            Track("1", "Song 1", "Artist", "Album", 200, "Album Artist"),
+            Track("2", "Song 2", "Artist", "Other Album", 210, "Album Artist"),
+        ]
+
+    def tearDown(self) -> None:
+        self.window.executor.shutdown(wait=True)
+        self.root.destroy()
+
+    def finish_operation(self) -> None:
+        deadline = time.monotonic() + 5
+        while self.window.busy and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(0.01)
+        self.root.update()
+        self.assertFalse(self.window.busy, "Window operation did not finish")
+
+    def test_select_album_preview_and_apply_only_that_album(self) -> None:
+        self.window.populate_library(self.tracks)
+        artist_node = self.window.tree.get_children()[0]
+        album_node = self.window.tree.get_children(artist_node)[0]
+        self.window.tree.selection_set(album_node)
+        self.root.update()
+
+        with patch("gui.fetch_lrclib_lyrics", return_value=("Example text", "matched")) as fetch, \
+             patch("gui.set_lyrics_if_empty", return_value="UPDATED") as write, \
+             patch("gui.messagebox.askyesno", return_value=True):
+            self.window.start_preview()
+            self.finish_operation()
+            fetch.assert_called_once_with(self.tracks[0])
+            write.assert_not_called()
+            self.assertEqual(len(self.window.preview), 1)
+
+            self.window.start_apply()
+            self.finish_operation()
+            write.assert_called_once_with(self.tracks[0], "Example text", target_artist="")
+
+    def test_changing_selection_discards_preview(self) -> None:
+        self.window.populate_library(self.tracks)
+        artist_node = self.window.tree.get_children()[0]
+        first, second = self.window.tree.get_children(artist_node)
+        self.window.tree.selection_set(first)
+        self.root.update()
+
+        with patch("gui.fetch_lrclib_lyrics", return_value=("Example text", "matched")):
+            self.window.start_preview()
+            self.finish_operation()
+        self.assertEqual(len(self.window.preview), 1)
+        self.window.tree.selection_set(second)
+        self.root.update()
+        self.assertEqual(self.window.preview, [])
+        self.assertEqual(str(self.window.apply_button["state"]), "disabled")
+
+    def test_select_entire_library_and_load_scope(self) -> None:
+        with patch("gui.scan_missing_tracks", return_value=self.tracks) as scan:
+            self.window.load_library()
+            self.finish_operation()
+            scan.assert_called_once_with("")
+        self.window.select_all()
+        self.root.update()
+        selected = tracks_for_selection(
+            self.window.tracks, self.window.node_tracks, self.window.tree.selection()
+        )
+        self.assertEqual(selected, self.tracks)
+
+    def test_stopped_preview_cannot_be_applied(self) -> None:
+        self.window.populate_library(self.tracks)
+        self.window.select_all()
+        self.root.update()
+
+        def stop_after_first(_track: Track) -> tuple[str | None, str]:
+            self.window.cancel_event.set()
+            return "Example text", "matched"
+
+        with patch("gui.fetch_lrclib_lyrics", side_effect=stop_after_first) as fetch:
+            self.window.start_preview()
+            self.finish_operation()
+            self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(self.window.preview, [])
+        self.assertEqual(str(self.window.apply_button["state"]), "disabled")
+
+    def test_rate_limit_displays_error_and_cannot_apply(self) -> None:
+        self.window.populate_library(self.tracks)
+        self.window.select_all()
+        self.root.update()
+        with patch("gui.fetch_lrclib_lyrics", side_effect=RateLimitError("Please wait")), \
+             patch("gui.messagebox.showerror") as showerror:
+            self.window.start_preview()
+            self.finish_operation()
+            showerror.assert_called_once()
+        self.assertEqual(self.window.preview, [])
+        self.assertEqual(str(self.window.apply_button["state"]), "disabled")
+
+
+if __name__ == "__main__":
+    unittest.main()
