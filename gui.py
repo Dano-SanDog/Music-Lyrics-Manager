@@ -10,12 +10,14 @@ from tkinter import messagebox, ttk
 from typing import Callable
 
 from main import (
+    Alternative,
     AppleScriptError,
     LyricsServiceError,
     RateLimitError,
     Track,
     configure_logging,
     fetch_lrclib_lyrics,
+    find_lrclib_alternatives,
     scan_missing_tracks,
     set_lyrics_if_empty,
 )
@@ -32,6 +34,7 @@ class Preview:
 class WorkResult:
     tracks: list[Track] | None = None
     previews: list[Preview] | None = None
+    alternatives: list[Alternative] | None = None
     cancelled: bool = False
 
 
@@ -59,6 +62,7 @@ class LyricsWindow:
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.future: Future[WorkResult] | None = None
         self.operation = ""
+        self.review_index: int | None = None
         self.cancel_event = threading.Event()
         self.busy = False
 
@@ -111,9 +115,15 @@ class LyricsWindow:
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.selection_changed)
 
-        ttk.Label(result_frame, text="Preview / results").pack(anchor="w", pady=(8, 0))
+        results_header = ttk.Frame(result_frame)
+        results_header.pack(fill="x", pady=(8, 0))
+        ttk.Label(results_header, text="Preview / results").pack(side="left")
+        self.review_button = ttk.Button(
+            results_header, text="Find Alternatives for Selected Song", command=self.start_alternatives
+        )
+        self.review_button.pack(side="right")
         self.results = ttk.Treeview(
-            result_frame, columns=("song", "artist", "album", "status"), show="headings", selectmode="none"
+            result_frame, columns=("song", "artist", "album", "status"), show="headings", selectmode="browse"
         )
         for column, title, width in (
             ("song", "Song", 240), ("artist", "Artist", 180),
@@ -125,6 +135,7 @@ class LyricsWindow:
         self.results.configure(yscrollcommand=result_scroll.set)
         result_scroll.pack(side="right", fill="y")
         self.results.pack(fill="both", expand=True)
+        self.results.bind("<<TreeviewSelect>>", lambda _event: self.update_buttons())
         self.update_buttons()
         root.after(100, self.poll_events)
 
@@ -138,8 +149,15 @@ class LyricsWindow:
             state="normal" if any(item.lyrics is not None for item in self.preview) and not self.busy else "disabled"
         )
         self.cancel_button.configure(
-            state="normal" if self.busy and self.operation in {"preview", "apply"} else "disabled"
+            state="normal" if self.busy and self.operation in {"preview", "apply", "alternatives"} else "disabled"
         )
+        selected = self.results.selection()
+        can_review = (
+            not self.busy and bool(selected) and selected[0].isdigit()
+            and int(selected[0]) < len(self.preview)
+            and self.preview[int(selected[0])].lyrics is None
+        )
+        self.review_button.configure(state="normal" if can_review else "disabled")
 
     def clear_preview(self) -> None:
         self.preview = []
@@ -244,10 +262,109 @@ class LyricsWindow:
 
     def show_results(self, results: list[Preview]) -> None:
         self.results.delete(*self.results.get_children())
-        for item in results:
-            self.results.insert("", "end", values=(
+        for index, item in enumerate(results):
+            self.results.insert("", "end", iid=str(index), values=(
                 item.track.title, item.track.artist, item.track.album, item.status
             ))
+
+    def start_alternatives(self) -> None:
+        selected = self.results.selection()
+        if not selected or not selected[0].isdigit():
+            return
+        index = int(selected[0])
+        if index >= len(self.preview) or self.preview[index].lyrics is not None:
+            return
+        track = self.preview[index].track
+        self.review_index = index
+        self.status.set(f"Looking for alternatives: {track.artist} - {track.title}")
+
+        def find_alternatives() -> WorkResult:
+            if self.cancel_event.wait(0.5):
+                return WorkResult(cancelled=True)
+            alternatives = find_lrclib_alternatives(track)
+            if self.cancel_event.is_set():
+                return WorkResult(cancelled=True)
+            return WorkResult(alternatives=alternatives)
+
+        self.start_worker("alternatives", find_alternatives)
+
+    def show_alternatives(self, index: int, alternatives: list[Alternative]) -> None:
+        track = self.preview[index].track
+        if not alternatives:
+            self.status.set(f"No alternatives found for {track.artist} - {track.title}.")
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Review possible matches")
+        dialog.geometry("900x550")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text=f"Your song: {track.artist} — {track.title} | {track.album} | {track.duration} seconds",
+            wraplength=850,
+        ).pack(anchor="w")
+        ttk.Label(
+            frame,
+            text="Versions can have different lyrics. Compare the title, album and duration before approving.",
+            wraplength=850,
+        ).pack(anchor="w", pady=6)
+        candidates = ttk.Treeview(
+            frame, columns=("title", "artist", "album", "duration", "id"), show="headings", selectmode="browse"
+        )
+        for column, heading, width in (
+            ("title", "Title", 230), ("artist", "Artist", 160), ("album", "Album", 240),
+            ("duration", "Seconds", 80), ("id", "LRCLIB ID", 80),
+        ):
+            candidates.heading(column, text=heading)
+            candidates.column(column, width=width)
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=candidates.yview)
+        candidates.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        candidates.pack(fill="both", expand=True)
+        for candidate_index, candidate in enumerate(alternatives):
+            candidates.insert("", "end", iid=str(candidate_index), values=(
+                candidate.title, candidate.artist, candidate.album, f"{candidate.duration:g}", candidate.record_id
+            ))
+
+        ttk.Label(frame, text="Lyrics for the selected candidate:").pack(anchor="w", pady=(8, 0))
+        lyrics_preview = tk.Text(frame, height=6, wrap="word", state="disabled")
+        lyrics_preview.pack(fill="x")
+
+        def show_lyrics(_event: tk.Event) -> None:
+            selection = candidates.selection()
+            lyrics_preview.configure(state="normal")
+            lyrics_preview.delete("1.0", "end")
+            if selection:
+                lyrics_preview.insert("1.0", alternatives[int(selection[0])].lyrics)
+            lyrics_preview.configure(state="disabled")
+
+        candidates.bind("<<TreeviewSelect>>", show_lyrics)
+
+        def approve() -> None:
+            selection = candidates.selection()
+            if not selection:
+                messagebox.showinfo("Select a match", "Choose a possible match first.", parent=dialog)
+                return
+            candidate = alternatives[int(selection[0])]
+            self.preview[index] = Preview(
+                track, candidate.lyrics,
+                f"Approved alternative: {candidate.title} ({candidate.album}, {candidate.duration:g}s; ID {candidate.record_id})",
+            )
+            logging.info(
+                "Approved LRCLIB alternative %s for %s - %s", candidate.record_id, track.artist, track.title
+            )
+            dialog.destroy()
+            self.show_results(self.preview)
+            self.status.set("Alternative approved for preview. No lyrics have been changed.")
+            self.update_buttons()
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
+        ttk.Button(actions, text="Use Selected Match", command=approve).pack(side="right", padx=8)
 
     def start_apply(self) -> None:
         matches = [item for item in self.preview if item.lyrics is not None]
@@ -315,12 +432,23 @@ class LyricsWindow:
                 else:
                     self.preview = result.previews
                     count = sum(item.lyrics is not None for item in self.preview)
-                    self.status.set(f"Preview complete: {count} matches. No lyrics have been changed.")
+                    self.status.set(
+                        f"Preview complete: {count} matches. Select a skipped song to find alternatives."
+                    )
+            elif self.operation == "alternatives":
+                result = future.result()
+                if result.cancelled:
+                    self.status.set("Alternative search stopped. No lyrics have been changed.")
+                elif result.alternatives is None or self.review_index is None:
+                    raise RuntimeError("Alternative search returned no result.")
+                else:
+                    self.show_alternatives(self.review_index, result.alternatives)
             elif self.operation == "apply":
                 result = future.result()
                 if result.previews is None:
                     raise RuntimeError("Lyrics update returned no result.")
                 self.show_results(result.previews)
+                self.preview = []
                 count = sum(item.status == "UPDATED" for item in result.previews)
                 action = "Stopped" if result.cancelled else "Finished"
                 self.status.set(f"{action}: {count} songs updated. Reload the library to see remaining songs.")

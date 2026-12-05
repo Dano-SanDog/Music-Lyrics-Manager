@@ -1,10 +1,11 @@
 import time
 import tkinter as tk
 import unittest
+from tkinter import ttk
 from unittest.mock import patch
 
 from gui import LyricsWindow, tracks_for_selection
-from main import RateLimitError, Track
+from main import Alternative, RateLimitError, Track
 
 
 class SelectionTests(unittest.TestCase):
@@ -115,6 +116,56 @@ class WindowTests(unittest.TestCase):
             showerror.assert_called_once()
         self.assertEqual(self.window.preview, [])
         self.assertEqual(str(self.window.apply_button["state"]), "disabled")
+
+    def test_alternative_requires_individual_approval_before_apply(self) -> None:
+        self.root.deiconify()
+        self.window.populate_library(self.tracks)
+        artist_node = self.window.tree.get_children()[0]
+        album_node = self.window.tree.get_children(artist_node)[0]
+        self.window.tree.selection_set(album_node)
+        self.root.update()
+        alternative = Alternative(42, "Song 1 (Live)", "Artist", "Live Album", 220, "Example")
+        other = Alternative(43, "Song 1", "Artist", "Studio Album", 200, "Other lyrics")
+
+        with patch("gui.fetch_lrclib_lyrics", return_value=(None, "no LRCLIB match")), \
+             patch("gui.find_lrclib_alternatives", return_value=[alternative, other]), \
+             patch("gui.set_lyrics_if_empty", return_value="UPDATED") as write, \
+             patch("gui.messagebox.askyesno", return_value=True):
+            self.window.start_preview()
+            self.finish_operation()
+            self.window.results.selection_set("0")
+            self.root.update()
+            self.window.start_alternatives()
+            self.finish_operation()
+            self.assertIsNone(self.window.preview[0].lyrics)
+            write.assert_not_called()
+
+            dialog = next(child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel))
+            frame = dialog.winfo_children()[0]
+            candidates = next(child for child in frame.winfo_children() if isinstance(child, ttk.Treeview))
+            candidates.selection_set("0")
+            self.root.update()
+            lyrics_preview = next(child for child in frame.winfo_children() if isinstance(child, tk.Text))
+            self.assertEqual(lyrics_preview.get("1.0", "end-1c"), "Example")
+            self.assertIsNone(self.window.preview[0].lyrics)
+            write.assert_not_called()
+            candidates.selection_set("1")
+            self.root.update()
+            self.assertEqual(lyrics_preview.get("1.0", "end-1c"), "Other lyrics")
+            candidates.selection_set("0")
+            self.root.update()
+            actions = frame.winfo_children()[-1]
+            approve = next(child for child in actions.winfo_children() if child["text"] == "Use Selected Match")
+            approve.invoke()
+            self.root.update()
+            self.assertEqual(self.window.preview[0].lyrics, "Example")
+            self.assertIn("Approved alternative", self.window.preview[0].status)
+
+            self.window.start_apply()
+            self.finish_operation()
+            write.assert_called_once_with(self.tracks[0], "Example", target_artist="")
+            self.assertEqual(self.window.preview, [])
+            self.assertEqual(str(self.window.apply_button["state"]), "disabled")
 
 
 if __name__ == "__main__":

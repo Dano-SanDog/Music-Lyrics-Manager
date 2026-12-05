@@ -16,6 +16,7 @@ from main import (
     RateLimitError,
     Track,
     fetch_lrclib_lyrics,
+    find_lrclib_alternatives,
     find_local_lyrics,
     main,
     normalized_key,
@@ -23,6 +24,7 @@ from main import (
     scan_missing_tracks,
     safe_filename_component,
     set_lyrics_if_empty,
+    simplified_title,
 )
 
 
@@ -189,6 +191,50 @@ class LrclibTests(unittest.TestCase):
              patch("main.configure_logging"):
             self.assertEqual(main([]), 0)
             fetch.assert_not_called()
+
+
+class AlternativeSearchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.track = Track("AB12", "Song (Live at Hall) - Long Version", "Artist", "Live Album", 310)
+        self.record = {
+            "id": 42, "trackName": "Song", "artistName": "Artist",
+            "albumName": "Studio Album", "duration": 240,
+            "instrumental": False, "plainLyrics": "Example text",
+        }
+
+    def test_simplifies_version_suffixes_without_removing_internal_words(self) -> None:
+        self.assertEqual(simplified_title(self.track.title), "Song")
+        self.assertEqual(simplified_title("Song - Alternative Version"), "Song")
+        self.assertEqual(simplified_title("Song Live at the Hall"), "Song")
+        self.assertEqual(simplified_title("Live and Let Die"), "Live and Let Die")
+        self.assertEqual(simplified_title("Song (Remastered (2020))"), "Song")
+
+    def test_search_only_returns_same_artist_and_base_title_with_plain_lyrics(self) -> None:
+        records = [
+            self.record,
+            self.record | {"id": 43, "artistName": "Different Artist"},
+            self.record | {"id": 44, "trackName": "Another Song"},
+            self.record | {"id": 45, "instrumental": True},
+            self.record | {"id": 46, "plainLyrics": None},
+        ]
+        with patch("main.urllib.request.urlopen", return_value=io.BytesIO(json.dumps(records).encode())) as request:
+            results = find_lrclib_alternatives(self.track)
+        self.assertEqual([item.record_id for item in results], [42])
+        self.assertEqual(results[0].album, "Studio Album")
+        self.assertEqual(results[0].duration, 240)
+        self.assertIn("track_name=Song", request.call_args.args[0].full_url)
+
+    def test_invalid_or_missing_duration_does_not_search(self) -> None:
+        track = Track("AB12", "Song (Live)", "Artist", "Album", None)
+        with patch("main.urllib.request.urlopen") as request:
+            with self.assertRaisesRegex(RuntimeError, "valid duration"):
+                find_lrclib_alternatives(track)
+            request.assert_not_called()
+
+    def test_malformed_response_is_reported(self) -> None:
+        with patch("main.urllib.request.urlopen", return_value=io.BytesIO(b"{}")):
+            with self.assertRaisesRegex(RuntimeError, "invalid search response"):
+                find_lrclib_alternatives(self.track)
 
 
 if __name__ == "__main__":

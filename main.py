@@ -163,6 +163,16 @@ class LocalMatch:
     reason: str | None
 
 
+@dataclass(frozen=True)
+class Alternative:
+    record_id: int
+    title: str
+    artist: str
+    album: str
+    duration: float
+    lyrics: str
+
+
 def safe_filename_component(value: str) -> str:
     return INVALID_FILENAME_CHARS.sub("_", value).strip().rstrip(".")
 
@@ -234,6 +244,54 @@ def normalized_key(value: str) -> str:
     return unicodedata.normalize("NFC", value).casefold()
 
 
+def simplified_title(title: str) -> str:
+    previous = None
+    while title != previous:
+        previous = title
+        title = re.sub(r"\([^()]*\)", " ", title)
+    title = re.sub(
+        r"\s*[-–—:]\s*(?:live|long|extended|alternate|alternative)\b.*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
+    title = re.sub(
+        r"\s+live\s+(?:at|from|in)\b.*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
+    title = re.sub(
+        r"\s+(?:live|long|extended|alternate|alternative)(?:\s+version)?\s*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
+    return " ".join(title.split()).strip(" -–—:")
+
+
+def request_lrclib(endpoint: str, params: dict[str, str | int]) -> object:
+    query = urllib.parse.urlencode(params)
+    request = urllib.request.Request(
+        f"https://lrclib.net/api/{endpoint}?{query}",
+        headers={"User-Agent": "MusicLyricsManager/0.1"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code == 404 and endpoint == "get":
+            return None
+        if error.code in {429, 503}:
+            retry_after = error.headers.get("Retry-After")
+            delay = f"{retry_after} seconds or more" if retry_after else "a while"
+            reason = "rate limit reached" if error.code == 429 else "is unavailable"
+            raise RateLimitError(f"LRCLIB {reason}; wait {delay} before retrying.") from error
+        raise LyricsServiceError(f"LRCLIB returned HTTP {error.code}.") from error
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise LyricsServiceError(f"Could not retrieve LRCLIB data: {error}") from error
+
+
 def fetch_lrclib_lyrics(track: Track) -> tuple[str | None, str]:
     if not track.title.strip() or not track.artist.strip() or not track.album.strip():
         return None, "missing title, artist, or album metadata"
@@ -242,34 +300,14 @@ def fetch_lrclib_lyrics(track: Track) -> tuple[str | None, str]:
     if not 1 <= track.duration <= 3600:
         return None, "duration is outside LRCLIB's supported range"
 
-    params = urllib.parse.urlencode({
+    record = request_lrclib("get", {
         "track_name": track.title,
         "artist_name": track.artist,
         "album_name": track.album,
         "duration": track.duration,
     })
-    request = urllib.request.Request(
-        f"https://lrclib.net/api/get?{params}",
-        headers={"User-Agent": "MusicLyricsManager/0.1"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            record = json.load(response)
-    except urllib.error.HTTPError as error:
-        if error.code == 404:
-            return None, "no LRCLIB match"
-        if error.code == 429:
-            retry_after = error.headers.get("Retry-After")
-            delay = f"{retry_after} seconds or more" if retry_after else "a while"
-            raise RateLimitError(f"LRCLIB rate limit reached; wait {delay} before retrying.") from error
-        if error.code == 503:
-            retry_after = error.headers.get("Retry-After")
-            delay = f"{retry_after} seconds or more" if retry_after else "a while"
-            raise RateLimitError(f"LRCLIB is unavailable; wait {delay} before retrying.") from error
-        raise LyricsServiceError(f"LRCLIB returned HTTP {error.code}.") from error
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError) as error:
-        raise LyricsServiceError(f"Could not retrieve LRCLIB data: {error}") from error
-
+    if record is None:
+        return None, "no LRCLIB match"
     if not isinstance(record, dict):
         raise LyricsServiceError("LRCLIB returned an invalid response.")
     for key, expected in (("trackName", track.title), ("artistName", track.artist), ("albumName", track.album)):
@@ -289,6 +327,44 @@ def fetch_lrclib_lyrics(track: Track) -> tuple[str | None, str]:
     if "\x00" in lyrics:
         raise LyricsServiceError("LRCLIB returned lyrics containing an invalid null character.")
     return lyrics, "matched"
+
+
+def find_lrclib_alternatives(track: Track) -> list[Alternative]:
+    title = simplified_title(track.title)
+    if not title or not track.artist.strip():
+        raise LyricsServiceError("Cannot search without a usable song title and artist.")
+    if track.duration is None or not 1 <= track.duration <= 3600:
+        raise LyricsServiceError("Cannot safely apply lyrics without a valid duration in Music.")
+    records = request_lrclib("search", {"track_name": title, "artist_name": track.artist})
+    if not isinstance(records, list):
+        raise LyricsServiceError("LRCLIB returned an invalid search response.")
+
+    alternatives: list[Alternative] = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise LyricsServiceError("LRCLIB returned an invalid search result.")
+        record_id = record.get("id")
+        name = record.get("trackName")
+        artist = record.get("artistName")
+        album = record.get("albumName")
+        duration = record.get("duration")
+        lyrics = record.get("plainLyrics")
+        if (
+            isinstance(record_id, bool) or not isinstance(record_id, int)
+            or not isinstance(name, str) or not isinstance(artist, str) or not isinstance(album, str)
+            or isinstance(duration, bool) or not isinstance(duration, (int, float))
+            or not math.isfinite(duration) or duration <= 0
+        ):
+            raise LyricsServiceError("LRCLIB returned a search result with invalid metadata.")
+        if (
+            normalized_key(simplified_title(name)) != normalized_key(title)
+            or normalized_key(artist.strip()) != normalized_key(track.artist.strip())
+            or record.get("instrumental") is not False
+            or not isinstance(lyrics, str) or not lyrics.strip() or "\x00" in lyrics
+        ):
+            continue
+        alternatives.append(Alternative(record_id, name, artist, album, float(duration), lyrics))
+    return alternatives
 
 
 def set_lyrics_if_empty(track: Track, lyrics: str, target_artist: str = TARGET_ARTIST) -> str:

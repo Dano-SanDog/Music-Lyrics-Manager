@@ -11,7 +11,8 @@ Only use lyrics you have permission to use. LRCLIB is a third-party online servi
 - The tool checks each track again immediately before writing and skips it if lyrics are present or track details have changed.
 - The window can select missing-lyrics songs, albums, or the whole library. The original terminal commands remain limited to Robin Trower.
 - It sets only the track's lyrics property through Apple Music. It does not edit playlists, ratings, artwork, or play counts.
-- LRCLIB matches must have the same title, artist and album (ignoring case), and a duration within two seconds. Instrumentals and records without plain lyrics are skipped.
+- Automatic LRCLIB matches must have the same title, artist and album (ignoring case), and a duration within two seconds. Instrumentals and records without plain lyrics are skipped.
+- Alternative versions can be searched and approved individually in the window. Their album and duration can differ, so review them carefully; approval does not write lyrics.
 - Songs without a duration remain visible but are skipped because a safe match cannot be verified.
 - Local files are matched by artist and title. Ambiguous matches are skipped rather than guessed.
 - Runs are recorded in `music_lyrics.log`.
@@ -27,9 +28,10 @@ Only use lyrics you have permission to use. LRCLIB is a third-party online servi
 2. Click **Load Library**. Only songs without lyrics appear, grouped by album artist and album.
 3. Expand an artist or album and click songs or albums, or click **Select Entire Library**. Hold the Command key to select multiple items.
 4. Click **Preview Lyrics**. This sends the selected songs' titles, artists, albums and durations to LRCLIB, but does not change Music.
-5. Review the results. After backing up your Music library and files, click **Add Previewed Lyrics** and confirm. Only matches from that preview are applied. If you change the selection, preview again.
+5. To look for a different version of a skipped song, select its result row and click **Find Alternatives for Selected Song**. The search omits parenthesized text and common version suffixes such as `- Live` or `Long Version`. Select a candidate to inspect its lyrics, and approve it only if its title, artist, album, duration and lyrics look right. Live and alternate versions can have different lyrics. Repeat for other songs as needed.
+6. Review the results. After backing up your Music library and files, click **Add Previewed Lyrics** and confirm. Only exact matches and alternatives you individually approved from that preview are applied. If you change the library selection, preview again.
 
-The **Stop** button stops a preview or update after the current song; songs already updated remain changed. The window only scans Music's file tracks; cloud-only and streaming tracks are not included. It may take time to scan large libraries.
+Alternative searches use LRCLIB, not another provider. LRCLIB returns at most 20 search results, so an unavailable result is not proof that no other version exists. The **Stop** button stops a preview or update after the current song; songs already updated remain changed. The window only scans Music's file tracks; cloud-only and streaming tracks are not included. It may take time to scan large libraries.
 
 ## Search LRCLIB
 
