@@ -62,6 +62,7 @@ class LyricsWindow:
 
         self.tracks: list[Track] = []
         self.node_tracks: dict[str, set[str]] = {}
+        self.show_missing_only = False
         self.preview: list[Preview] = []
         self.progress: queue.Queue[str] = queue.Queue()
         self.executor = ThreadPoolExecutor(max_workers=1)
@@ -90,11 +91,17 @@ class LyricsWindow:
         self.load_button.pack(side="left")
         self.all_button = ttk.Button(buttons, text="Select Entire Library", command=self.select_all)
         self.all_button.pack(side="left", padx=6)
-        self.preview_button = ttk.Button(buttons, text="Preview Lyrics", command=self.start_preview)
+        self.missing_button = ttk.Button(
+            buttons, text="Show Missing Lyrics", command=self.toggle_missing_filter
+        )
+        self.missing_button.pack(side="left")
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=(4, 0))
+        self.preview_button = ttk.Button(actions, text="Preview Lyrics", command=self.start_preview)
         self.preview_button.pack(side="left")
-        self.apply_button = ttk.Button(buttons, text="Add Previewed Lyrics", command=self.start_apply)
+        self.apply_button = ttk.Button(actions, text="Add Previewed Lyrics", command=self.start_apply)
         self.apply_button.pack(side="left", padx=6)
-        self.cancel_button = ttk.Button(buttons, text="Stop", command=self.cancel)
+        self.cancel_button = ttk.Button(actions, text="Stop", command=self.cancel)
         self.cancel_button.pack(side="left")
 
         self.status = tk.StringVar(value="Click Load Library to find songs without lyrics.")
@@ -107,7 +114,7 @@ class LyricsWindow:
         panes.add(library_frame, weight=3)
         panes.add(result_frame, weight=2)
 
-        ttk.Label(library_frame, text="Library: artists, albums and songs without lyrics").pack(anchor="w")
+        ttk.Label(library_frame, text="Library: artists, albums and songs").pack(anchor="w")
         self.tree = ttk.Treeview(library_frame, columns=("artist", "album", "lyrics"), selectmode="extended")
         self.tree.heading("#0", text="Artist / Album / Song")
         self.tree.heading("artist", text="Song artist")
@@ -155,7 +162,8 @@ class LyricsWindow:
 
     def update_buttons(self) -> None:
         self.load_button.configure(state="disabled" if self.busy else "normal")
-        self.all_button.configure(state="normal" if self.tracks and not self.busy else "disabled")
+        self.all_button.configure(state="normal" if self.tree.get_children() and not self.busy else "disabled")
+        self.missing_button.configure(state="normal" if self.tracks and not self.busy else "disabled")
         self.preview_button.configure(
             state="normal" if self.tree.selection() and not self.busy else "disabled"
         )
@@ -214,11 +222,22 @@ class LyricsWindow:
                 track.persistent_id,
             ),
         )
+        self.render_library()
+        missing = sum(track.lyrics_state == "missing" for track in tracks)
+        unavailable = sum(track.lyrics_state == "unavailable" for track in tracks)
+        self.status.set(f"Loaded {len(tracks)} tracks: {missing} missing lyrics, {unavailable} unavailable.")
+        self.update_buttons()
+
+    def render_library(self) -> None:
+        visible_tracks = [
+            track for track in self.tracks
+            if not self.show_missing_only or track.lyrics_state == "missing"
+        ]
         self.tree.delete(*self.tree.get_children())
         self.node_tracks.clear()
         artists: dict[str, str] = {}
         albums: dict[tuple[str, str], str] = {}
-        for track in self.tracks:
+        for track in visible_tracks:
             artist = track.album_artist or track.artist or "(Unknown artist)"
             album = track.album or "(Unknown album)"
             if artist not in artists:
@@ -241,9 +260,25 @@ class LyricsWindow:
             self.node_tracks[song_node] = {track.persistent_id}
             self.node_tracks[album_node].add(track.persistent_id)
             self.node_tracks[artist_node].add(track.persistent_id)
-        missing = sum(track.lyrics_state == "missing" for track in tracks)
-        unavailable = sum(track.lyrics_state == "unavailable" for track in tracks)
-        self.status.set(f"Loaded {len(tracks)} tracks: {missing} missing lyrics, {unavailable} unavailable.")
+
+    def toggle_missing_filter(self) -> None:
+        if not self.tracks or self.busy:
+            return
+        self.show_missing_only = not self.show_missing_only
+        self.render_library()
+        self.clear_preview()
+        self.missing_button.configure(
+            text="Show All Songs" if self.show_missing_only else "Show Missing Lyrics"
+        )
+        self.all_button.configure(
+            text="Select Visible Songs" if self.show_missing_only else "Select Entire Library"
+        )
+        if self.show_missing_only:
+            missing = sum(track.lyrics_state == "missing" for track in self.tracks)
+            self.status.set(f"Showing only tracks with missing lyrics: {missing}.")
+        else:
+            self.status.set(f"Showing all {len(self.tracks)} library tracks.")
+        self.update_buttons()
 
     def select_all(self) -> None:
         self.tree.selection_set(self.tree.get_children())

@@ -121,6 +121,63 @@ class WindowTests(unittest.TestCase):
             fetch.assert_called_once_with(tracks[0])
         self.assertEqual(len(self.window.preview), 1)
 
+    def test_missing_filter_shows_only_missing_tracks_and_toggles_back(self) -> None:
+        tracks = [
+            self.tracks[0],
+            Track("2", "Song 2", "Artist", "Other Album", 210, "Album Artist", "present"),
+            Track("3", "Song 3", "Artist", "Other Album", 220, "Album Artist", "unavailable"),
+        ]
+        self.window.populate_library(tracks)
+        self.window.select_all()
+        self.root.update()
+        with patch("gui.fetch_lrclib_lyrics", return_value=("Example text", "matched")):
+            self.window.start_preview()
+            self.finish_operation()
+        self.assertEqual(len(self.window.preview), 1)
+
+        self.window.missing_button.invoke()
+
+        visible_ids = set().union(*self.window.node_tracks.values())
+        self.assertEqual(visible_ids, {"1"})
+        self.assertEqual(self.window.preview, [])
+        self.assertEqual(self.window.missing_button["text"], "Show All Songs")
+        self.assertEqual(self.window.all_button["text"], "Select Visible Songs")
+        self.assertEqual(self.window.status.get(), "Showing only tracks with missing lyrics: 1.")
+        self.window.select_all()
+        selected = tracks_for_selection(
+            self.window.tracks, self.window.node_tracks, self.window.tree.selection()
+        )
+        self.assertEqual(selected, [tracks[0]])
+
+        self.window.missing_button.invoke()
+
+        visible_ids = set().union(*self.window.node_tracks.values())
+        self.assertEqual(visible_ids, {"1", "2", "3"})
+        self.assertEqual(self.window.missing_button["text"], "Show Missing Lyrics")
+        self.assertEqual(self.window.all_button["text"], "Select Entire Library")
+
+    def test_filter_with_no_missing_songs_can_be_reversed(self) -> None:
+        self.window.populate_library([
+            Track("1", "Song", "Artist", "Album", 200, lyrics_state="present"),
+        ])
+        self.window.missing_button.invoke()
+        self.assertEqual(self.window.tree.get_children(), ())
+        self.assertEqual(str(self.window.all_button["state"]), "disabled")
+        self.assertEqual(str(self.window.missing_button["state"]), "normal")
+        self.window.missing_button.invoke()
+        self.assertTrue(self.window.tree.get_children())
+
+    def test_toolbar_buttons_fit_minimum_window_width(self) -> None:
+        self.root.geometry("700x500")
+        self.root.deiconify()
+        self.root.update()
+        for button in (
+            self.window.load_button, self.window.all_button, self.window.missing_button,
+            self.window.preview_button, self.window.apply_button, self.window.cancel_button,
+        ):
+            with self.subTest(button=button["text"]):
+                self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+
     def test_write_not_retained_by_music_is_not_reported_as_updated(self) -> None:
         self.window.populate_library(self.tracks)
         artist_node = self.window.tree.get_children()[0]
