@@ -38,6 +38,21 @@ Only use lyrics you have permission to use. LRCLIB is a third-party online servi
 
 Searches send song titles and artists to the selected service and its upstream providers. Only use lyrics you have permission to use; free software and free API access do not grant rights to the lyrics. The **Stop** button stops a preview or update after the current song; songs already updated remain changed. It may take several minutes to scan a large library.
 
+### Transcribe a local song
+
+On an Apple Silicon Mac, install the optional transcription dependencies into the project's virtual environment:
+
+```bash
+python -m pip install -r requirements-transcription.txt
+```
+
+1. Start the window with `python gui.py` and click **Load Library**.
+2. Select exactly one song marked **Missing**, then click **Transcribe Song**. The song must be a local file track with a known duration. The first run downloads the Whisper small model from Hugging Face; transcription runs locally and does not upload the audio.
+3. Listen to the song and correct the draft in the review window, then click **Use These Lyrics**. Whisper is designed for speech and can miss or invent words in music, including instrumentals.
+4. Back up your Music library and files, then click **Add Previewed Lyrics** and confirm. Existing lyrics are never overwritten.
+
+Transcription can take several minutes and cannot be stopped with the **Stop** button once started. If the file, track details or lyrics change during transcription, the draft is rejected; reload the library and try again. The model stays in the Hugging Face cache for later use. Only transcribe material you have permission to use.
+
 ### Set up Lyrica on another Mac
 
 Lyrica is installed separately under `~/Library/Application Support/Music Lyrics Manager/Lyrica`. The app starts it on a local-only port when needed and stops it on exit. To install the tested revision without LyricsGenius:

@@ -26,6 +26,7 @@ from main import (
     set_lyrics_if_empty,
     simplified_title,
 )
+from transcribe import transcribe_track
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,8 @@ class WorkResult:
     tracks: list[Track] | None = None
     previews: list[Preview] | None = None
     alternatives: list[Alternative] | None = None
+    transcript: str | None = None
+    transcript_track: Track | None = None
     cancelled: bool = False
 
 
@@ -103,6 +106,10 @@ class LyricsWindow:
         self.apply_button.pack(side="left", padx=6)
         self.cancel_button = ttk.Button(actions, text="Stop", command=self.cancel)
         self.cancel_button.pack(side="left")
+        self.transcribe_button = ttk.Button(
+            actions, text="Transcribe Song", command=self.start_transcription
+        )
+        self.transcribe_button.pack(side="left", padx=6)
 
         self.status = tk.StringVar(value="Click Load Library to find songs without lyrics.")
         ttk.Label(frame, textvariable=self.status, wraplength=950).pack(anchor="w", pady=8)
@@ -166,6 +173,13 @@ class LyricsWindow:
         self.missing_button.configure(state="normal" if self.tracks and not self.busy else "disabled")
         self.preview_button.configure(
             state="normal" if self.tree.selection() and not self.busy else "disabled"
+        )
+        selected_tracks = tracks_for_selection(self.tracks, self.node_tracks, self.tree.selection())
+        self.transcribe_button.configure(
+            state="normal" if (
+                not self.busy and len(selected_tracks) == 1
+                and selected_tracks[0].lyrics_state == "missing"
+            ) else "disabled"
         )
         self.apply_button.configure(
             state="normal" if any(item.lyrics is not None for item in self.preview) and not self.busy else "disabled"
@@ -282,6 +296,56 @@ class LyricsWindow:
 
     def select_all(self) -> None:
         self.tree.selection_set(self.tree.get_children())
+
+    def start_transcription(self) -> None:
+        selected = tracks_for_selection(self.tracks, self.node_tracks, self.tree.selection())
+        if self.busy or len(selected) != 1 or selected[0].lyrics_state != "missing":
+            return
+        track = selected[0]
+        self.clear_preview()
+        self.status.set(
+            f"Transcribing {track.artist} - {track.title} locally. "
+            "The first run downloads the Whisper model and may take a while."
+        )
+        self.start_worker(
+            "transcription",
+            lambda: WorkResult(transcript=transcribe_track(track), transcript_track=track),
+        )
+
+    def show_transcription_review(self, track: Track, transcript: str) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Review local transcription")
+        dialog.geometry("800x500")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=f"Your song: {track.artist} — {track.title}", wraplength=750).pack(anchor="w")
+        ttk.Label(
+            frame,
+            text="Whisper can invent or miss words, especially in music. Listen, check and edit this draft.",
+            wraplength=750,
+        ).pack(anchor="w", pady=6)
+        lyrics = tk.Text(frame, wrap="word")
+        lyrics.insert("1.0", transcript)
+        lyrics.pack(fill="both", expand=True, pady=8)
+
+        def approve() -> None:
+            text = lyrics.get("1.0", "end-1c")
+            if not text.strip() or "\x00" in text:
+                messagebox.showerror("No lyrics", "Enter valid lyrics before approving.", parent=dialog)
+                return
+            self.preview = [Preview(track, text, "Approved: local transcription")]
+            logging.info("Approved local transcription for %s - %s", track.artist, track.title)
+            dialog.destroy()
+            self.show_results(self.preview)
+            self.status.set("Transcription approved for preview. No lyrics have been changed.")
+            self.update_buttons()
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x")
+        ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
+        ttk.Button(actions, text="Use These Lyrics", command=approve).pack(side="right", padx=8)
 
     def start_preview(self) -> None:
         selected = tracks_for_selection(self.tracks, self.node_tracks, self.tree.selection())
@@ -573,6 +637,12 @@ class LyricsWindow:
                     raise RuntimeError("Alternative search returned no result.")
                 else:
                     self.show_alternatives(self.review_index, result.alternatives)
+            elif self.operation == "transcription":
+                result = future.result()
+                if result.transcript is None or result.transcript_track is None:
+                    raise RuntimeError("Transcription returned no result.")
+                self.status.set("Review and edit the transcription; no lyrics have been changed.")
+                self.show_transcription_review(result.transcript_track, result.transcript)
             elif self.operation == "apply":
                 result = future.result()
                 if result.previews is None:

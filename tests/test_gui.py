@@ -167,6 +167,48 @@ class WindowTests(unittest.TestCase):
         self.window.missing_button.invoke()
         self.assertTrue(self.window.tree.get_children())
 
+    def test_transcription_is_editable_and_requires_approval_before_write(self) -> None:
+        self.root.deiconify()
+        self.window.populate_library([self.tracks[0]])
+        self.window.select_all()
+        self.root.update()
+        with patch("gui.transcribe_track", return_value="Draft words") as transcribe, \
+             patch("gui.set_lyrics_if_empty", return_value="UPDATED") as write, \
+             patch("gui.messagebox.askyesno", return_value=True):
+            self.window.transcribe_button.invoke()
+            self.finish_operation()
+            transcribe.assert_called_once_with(self.tracks[0])
+            write.assert_not_called()
+            self.assertEqual(self.window.preview, [])
+            dialog = next(child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel))
+            frame = dialog.winfo_children()[0]
+            text = next(child for child in frame.winfo_children() if isinstance(child, tk.Text))
+            self.assertEqual(text.get("1.0", "end-1c"), "Draft words")
+            text.delete("1.0", "end")
+            text.insert("1.0", "Reviewed words")
+            actions = frame.winfo_children()[-1]
+            approve = next(child for child in actions.winfo_children() if child["text"] == "Use These Lyrics")
+            approve.invoke()
+            write.assert_not_called()
+            self.assertEqual(self.window.preview[0].lyrics, "Reviewed words")
+            self.window.start_apply()
+            self.finish_operation()
+            write.assert_called_once_with(self.tracks[0], "Reviewed words", target_artist="")
+
+    def test_transcription_button_requires_one_missing_track(self) -> None:
+        self.window.populate_library([
+            self.tracks[0],
+            Track("2", "Song 2", "Artist", "Other Album", 210, lyrics_state="present"),
+        ])
+        self.window.select_all()
+        self.root.update()
+        self.assertEqual(str(self.window.transcribe_button["state"]), "disabled")
+        artist = self.window.tree.get_children()[0]
+        album = self.window.tree.get_children(artist)[0]
+        self.window.tree.selection_set(album)
+        self.root.update()
+        self.assertEqual(str(self.window.transcribe_button["state"]), "normal")
+
     def test_toolbar_buttons_fit_minimum_window_width(self) -> None:
         self.root.geometry("700x500")
         self.root.deiconify()
@@ -174,6 +216,7 @@ class WindowTests(unittest.TestCase):
         for button in (
             self.window.load_button, self.window.all_button, self.window.missing_button,
             self.window.preview_button, self.window.apply_button, self.window.cancel_button,
+            self.window.transcribe_button,
         ):
             with self.subTest(button=button["text"]):
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
