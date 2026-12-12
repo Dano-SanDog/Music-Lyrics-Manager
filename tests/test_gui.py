@@ -4,7 +4,7 @@ import unittest
 from tkinter import ttk
 from unittest.mock import patch
 
-from gui import LyricsWindow, tracks_for_selection
+from gui import LyricsWindow, Preview, tracks_for_selection
 from main import Alternative, RateLimitError, Track
 
 
@@ -242,9 +242,11 @@ class WindowTests(unittest.TestCase):
             text.insert("1.0", "Reviewed words")
             actions = frame.winfo_children()[-1]
             approve = next(child for child in actions.winfo_children() if child["text"] == "Use These Lyrics")
+            self.assertEqual(self.window.tracks[0].lyrics_state, "missing")
             approve.invoke()
             self.finish_operation()
             write.assert_called_once_with(self.tracks[0], "Reviewed words", target_artist="")
+            self.assertEqual(self.window.tracks[0].lyrics_state, "present")
 
     def test_transcription_button_requires_one_missing_track(self) -> None:
         self.window.populate_library([
@@ -307,6 +309,66 @@ class WindowTests(unittest.TestCase):
         self.assertIn("0 songs updated", self.window.status.get())
         values = self.window.results.item(self.window.results.get_children()[0], "values")
         self.assertEqual(values[3], "Not saved by Music")
+        self.assertEqual(self.window.tracks[0].lyrics_state, "missing")
+
+    def test_saved_songs_update_filter_and_failed_songs_remain_missing(self) -> None:
+        self.window.populate_library(self.tracks)
+        self.window.toggle_missing_filter()
+        artist = self.window.tree.get_children()[0]
+        album = self.window.tree.get_children(artist)[0]
+        song = self.window.tree.get_children(album)[0]
+        self.window.tree.selection_set(song)
+        self.root.update()
+        self.window.preview = [
+            Preview(self.tracks[0], "First lyrics", "Approved alternative"),
+            Preview(self.tracks[1], "Second lyrics", "Match found"),
+        ]
+        with patch("gui.set_lyrics_if_empty", side_effect=["UPDATED", "NOT_SAVED"]), \
+             patch("gui.messagebox.askyesno", return_value=True):
+            self.window.start_apply()
+            self.finish_operation()
+
+        self.assertEqual([track.lyrics_state for track in self.window.tracks], ["present", "missing"])
+        self.assertEqual(set().union(*self.window.node_tracks.values()), {"2"})
+        self.assertEqual(len(self.window.results.get_children()), 2)
+        self.window.toggle_missing_filter()
+        artist = self.window.tree.get_children()[0]
+        album = self.window.tree.get_children(artist)[0]
+        song = self.window.tree.get_children(album)[0]
+        self.assertEqual(self.window.tree.set(song, "lyrics"), "Already present")
+
+    def test_stopped_apply_updates_successful_songs_only(self) -> None:
+        self.window.populate_library(self.tracks)
+        self.window.preview = [
+            Preview(track, "Lyrics", "Match found") for track in self.tracks
+        ]
+
+        def stop_after_first(_track: Track, _lyrics: str, target_artist: str) -> str:
+            self.window.cancel_event.set()
+            return "UPDATED"
+
+        with patch("gui.set_lyrics_if_empty", side_effect=stop_after_first), \
+             patch("gui.messagebox.askyesno", return_value=True):
+            self.window.start_apply()
+            self.finish_operation()
+        self.assertEqual([track.lyrics_state for track in self.window.tracks], ["present", "missing"])
+        self.assertIn("Stopped: 1 songs updated", self.window.status.get())
+
+    def test_saving_last_missing_song_leaves_filter_reversible(self) -> None:
+        self.window.populate_library([self.tracks[0]])
+        self.window.toggle_missing_filter()
+        self.window.select_all()
+        self.root.update()
+        self.window.preview = [Preview(self.tracks[0], "Lyrics", "Match found")]
+        with patch("gui.set_lyrics_if_empty", return_value="UPDATED"), \
+             patch("gui.messagebox.askyesno", return_value=True):
+            self.window.start_apply()
+            self.finish_operation()
+        self.assertEqual(self.window.tree.get_children(), ())
+        self.assertEqual(str(self.window.all_button["state"]), "disabled")
+        self.assertEqual(len(self.window.results.get_children()), 1)
+        self.window.toggle_missing_filter()
+        self.assertTrue(self.window.tree.get_children())
 
     def test_rate_limit_displays_error_and_cannot_apply(self) -> None:
         self.window.populate_library(self.tracks)
@@ -363,12 +425,16 @@ class WindowTests(unittest.TestCase):
             self.root.update()
             self.assertEqual(self.window.preview[0].lyrics, "Example")
             self.assertIn("Approved alternative", self.window.preview[0].status)
+            self.assertEqual(self.window.tracks[0].lyrics_state, "missing")
 
             self.window.start_apply()
             self.finish_operation()
             write.assert_called_once_with(self.tracks[0], "Example", target_artist="")
             self.assertEqual(self.window.preview, [])
             self.assertEqual(str(self.window.apply_button["state"]), "disabled")
+            self.assertEqual(self.window.tracks[0].lyrics_state, "present")
+            song = self.window.tree.get_children(album_node)[0]
+            self.assertEqual(self.window.tree.set(song, "lyrics"), "Already present")
 
     def test_external_source_does_not_approve_or_write_automatically(self) -> None:
         self.root.deiconify()

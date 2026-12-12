@@ -7,7 +7,7 @@ import tkinter as tk
 import urllib.parse
 import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from tkinter import messagebox, ttk
 from typing import Callable
 
@@ -66,6 +66,7 @@ class LyricsWindow:
 
         self.tracks: list[Track] = []
         self.node_tracks: dict[str, set[str]] = {}
+        self.library_selection: tuple[str, ...] = ()
         self.show_missing_only = False
         self.preview: list[Preview] = []
         self.progress: queue.Queue[str] = queue.Queue()
@@ -216,8 +217,10 @@ class LyricsWindow:
         self.update_buttons()
 
     def selection_changed(self, _event: tk.Event) -> None:
-        if not self.busy:
+        selection = self.tree.selection()
+        if not self.busy and selection != self.library_selection:
             self.clear_preview()
+        self.library_selection = selection
 
     def set_busy(self, busy: bool) -> None:
         self.busy = busy
@@ -288,6 +291,37 @@ class LyricsWindow:
             self.node_tracks[song_node] = {track.persistent_id}
             self.node_tracks[album_node].add(track.persistent_id)
             self.node_tracks[artist_node].add(track.persistent_id)
+        self.library_selection = self.tree.selection()
+
+    def update_saved_tracks(self, updated_ids: set[str]) -> None:
+        if not updated_ids:
+            return
+        self.tracks = [
+            replace(track, lyrics_state="present", lyrics_error="")
+            if track.persistent_id in updated_ids else track
+            for track in self.tracks
+        ]
+        for artist in self.tree.get_children():
+            for album in self.tree.get_children(artist):
+                for song in self.tree.get_children(album):
+                    if self.node_tracks[song].isdisjoint(updated_ids):
+                        continue
+                    if self.show_missing_only:
+                        self.tree.delete(song)
+                        del self.node_tracks[song]
+                    else:
+                        self.tree.set(song, "lyrics", "Already present")
+                if self.show_missing_only:
+                    self.node_tracks[album].difference_update(updated_ids)
+                    if not self.node_tracks[album]:
+                        self.tree.delete(album)
+                        del self.node_tracks[album]
+            if self.show_missing_only:
+                self.node_tracks[artist].difference_update(updated_ids)
+                if not self.node_tracks[artist]:
+                    self.tree.delete(artist)
+                    del self.node_tracks[artist]
+        self.library_selection = self.tree.selection()
 
     def toggle_missing_filter(self) -> None:
         if not self.tracks or self.busy:
@@ -681,9 +715,13 @@ class LyricsWindow:
                     raise RuntimeError("Lyrics update returned no result.")
                 self.show_results(result.previews)
                 self.preview = []
-                count = sum(item.status == "UPDATED" for item in result.previews)
+                updated_ids = {
+                    item.track.persistent_id for item in result.previews if item.status == "UPDATED"
+                }
+                self.update_saved_tracks(updated_ids)
+                count = len(updated_ids)
                 action = "Stopped" if result.cancelled else "Finished"
-                self.status.set(f"{action}: {count} songs updated. Reload the library to see remaining songs.")
+                self.status.set(f"{action}: {count} songs updated.")
             self.update_buttons()
         self.root.after(100, self.poll_events)
 
