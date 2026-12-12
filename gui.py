@@ -45,6 +45,7 @@ class WorkResult:
     transcript: str | None = None
     transcript_track: Track | None = None
     cancelled: bool = False
+    apply_index: int | None = None
 
 
 def tracks_for_selection(
@@ -207,6 +208,7 @@ class LyricsWindow:
             not self.busy and bool(selected) and selected[0].isdigit()
             and int(selected[0]) < len(self.preview)
             and self.preview[int(selected[0])].lyrics is None
+            and self.preview[int(selected[0])].track.lyrics_state == "missing"
         )
         self.review_button.configure(state="normal" if can_review else "disabled")
         self.source_selector.configure(state="disabled" if self.busy else "readonly")
@@ -467,7 +469,10 @@ class LyricsWindow:
         if not selected or not selected[0].isdigit():
             return
         index = int(selected[0])
-        if index >= len(self.preview) or self.preview[index].lyrics is not None:
+        if (
+            index >= len(self.preview) or self.preview[index].lyrics is not None
+            or self.preview[index].track.lyrics_state != "missing"
+        ):
             return
         track = self.preview[index].track
         source = self.source.get()
@@ -570,6 +575,7 @@ class LyricsWindow:
             self.show_results(self.preview)
             self.status.set("Alternative approved for preview. No lyrics have been changed.")
             self.update_buttons()
+            self.start_apply(index)
 
         actions = ttk.Frame(frame)
         actions.pack(fill="x", pady=(8, 0))
@@ -620,14 +626,16 @@ class LyricsWindow:
             self.show_results(self.preview)
             self.status.set("Alternative approved for preview. No lyrics have been changed.")
             self.update_buttons()
+            self.start_apply(index)
 
         actions = ttk.Frame(frame)
         actions.pack(fill="x")
         ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
         ttk.Button(actions, text="Use These Lyrics", command=approve).pack(side="right", padx=8)
 
-    def start_apply(self) -> None:
-        matches = [item for item in self.preview if item.lyrics is not None]
+    def start_apply(self, index: int | None = None) -> None:
+        candidates = self.preview if index is None else [self.preview[index]]
+        matches = [item for item in candidates if item.lyrics is not None]
         if not matches:
             return
         if not messagebox.askyesno(
@@ -637,13 +645,14 @@ class LyricsWindow:
         ):
             return
         self.status.set(f"Adding lyrics to {len(matches)} songs...")
-        self.preview = []
+        if index is None:
+            self.preview = []
 
         def apply_tracks() -> WorkResult:
             results: list[Preview] = []
-            for index, item in enumerate(matches):
+            for position, item in enumerate(matches):
                 if self.cancel_event.is_set():
-                    return WorkResult(previews=results, cancelled=True)
+                    return WorkResult(previews=results, cancelled=True, apply_index=index)
                 assert item.lyrics is not None
                 try:
                     result = set_lyrics_if_empty(item.track, item.lyrics, target_artist="")
@@ -654,8 +663,8 @@ class LyricsWindow:
                     status = "Not saved by Music" if result == "NOT_SAVED" else result
                     logging.info("%s: %s - %s", result, item.track.artist, item.track.title)
                 results.append(Preview(item.track, None, status))
-                self.progress.put(f"Adding lyrics: {index + 1} of {len(matches)} songs")
-            return WorkResult(previews=results)
+                self.progress.put(f"Adding lyrics: {position + 1} of {len(matches)} songs")
+            return WorkResult(previews=results, apply_index=index)
 
         self.start_worker("apply", apply_tracks)
 
@@ -713,12 +722,20 @@ class LyricsWindow:
                 result = future.result()
                 if result.previews is None:
                     raise RuntimeError("Lyrics update returned no result.")
-                self.show_results(result.previews)
-                self.preview = []
                 updated_ids = {
                     item.track.persistent_id for item in result.previews if item.status == "UPDATED"
                 }
                 self.update_saved_tracks(updated_ids)
+                if result.apply_index is None:
+                    self.show_results(result.previews)
+                    self.preview = []
+                else:
+                    if result.previews:
+                        item = result.previews[0]
+                        if item.status == "UPDATED":
+                            item = replace(item, track=replace(item.track, lyrics_state="present", lyrics_error=""))
+                        self.preview[result.apply_index] = item
+                    self.show_results(self.preview)
                 count = len(updated_ids)
                 action = "Stopped" if result.cancelled else "Finished"
                 self.status.set(f"{action}: {count} songs updated.")

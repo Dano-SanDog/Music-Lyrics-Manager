@@ -422,15 +422,9 @@ class WindowTests(unittest.TestCase):
             actions = frame.winfo_children()[-1]
             approve = next(child for child in actions.winfo_children() if child["text"] == "Use Selected Match")
             approve.invoke()
-            self.root.update()
-            self.assertEqual(self.window.preview[0].lyrics, "Example")
-            self.assertIn("Approved alternative", self.window.preview[0].status)
-            self.assertEqual(self.window.tracks[0].lyrics_state, "missing")
-
-            self.window.start_apply()
             self.finish_operation()
             write.assert_called_once_with(self.tracks[0], "Example", target_artist="")
-            self.assertEqual(self.window.preview, [])
+            self.assertIsNone(self.window.preview[0].lyrics)
             self.assertEqual(str(self.window.apply_button["state"]), "disabled")
             self.assertEqual(self.window.tracks[0].lyrics_state, "present")
             song = self.window.tree.get_children(album_node)[0]
@@ -459,14 +453,15 @@ class WindowTests(unittest.TestCase):
             dialog.destroy()
             self.assertIsNone(self.window.preview[0].lyrics)
 
-    def test_wikisource_paste_requires_approval_and_never_writes_directly(self) -> None:
+    def test_wikisource_paste_requires_approval_and_confirmation(self) -> None:
         self.root.deiconify()
         self.window.populate_library(self.tracks)
         self.window.select_all()
         self.root.update()
         with patch("gui.fetch_lrclib_lyrics", return_value=(None, "no LRCLIB match")), \
              patch("gui.webbrowser.open", return_value=True) as browser, \
-             patch("gui.set_lyrics_if_empty") as write:
+             patch("gui.set_lyrics_if_empty", return_value="UPDATED") as write, \
+             patch("gui.messagebox.askyesno", return_value=True) as confirm:
             self.window.start_preview()
             self.finish_operation()
             self.window.results.selection_set("0")
@@ -486,8 +481,82 @@ class WindowTests(unittest.TestCase):
             actions = frame.winfo_children()[-1]
             approve = next(child for child in actions.winfo_children() if child["text"] == "Use These Lyrics")
             approve.invoke()
-            self.assertEqual(self.window.preview[0].lyrics, "Example")
+            self.finish_operation()
+            confirm.assert_called_once()
+            write.assert_called_once_with(self.tracks[0], "Example", target_artist="")
+
+    def test_alternative_save_only_writes_selected_song_and_keeps_other_previews(self) -> None:
+        self.root.deiconify()
+        self.window.populate_library(self.tracks)
+        self.window.select_all()
+        self.root.update()
+        self.window.preview = [
+            Preview(self.tracks[0], None, "No match"),
+            Preview(self.tracks[1], "Other approved lyrics", "Match found"),
+        ]
+        candidate = Alternative(None, "Song 1", "Artist", "Unknown", None, "Example", "lyrics.ovh")
+        with patch("gui.set_lyrics_if_empty", return_value="NOT_SAVED") as write, \
+             patch("gui.messagebox.askyesno", return_value=True):
+            self.window.show_alternatives(0, [candidate])
+            dialog = next(child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel))
+            frame = dialog.winfo_children()[0]
+            candidates = next(child for child in frame.winfo_children() if isinstance(child, ttk.Treeview))
+            candidates.selection_set("0")
+            actions = frame.winfo_children()[-1]
+            next(child for child in actions.winfo_children() if child["text"] == "Use Selected Match").invoke()
+            self.finish_operation()
+            write.assert_called_once_with(self.tracks[0], "Example", target_artist="")
+        self.assertEqual(self.window.preview[0].status, "Not saved by Music")
+        self.assertEqual(self.window.preview[1].lyrics, "Other approved lyrics")
+        self.assertEqual(str(self.window.apply_button["state"]), "normal")
+
+    def test_declining_alternative_save_keeps_reviewed_preview(self) -> None:
+        self.root.deiconify()
+        self.window.populate_library([self.tracks[0]])
+        self.window.select_all()
+        self.root.update()
+        self.window.preview = [Preview(self.tracks[0], None, "No match")]
+        candidate = Alternative(None, "Song 1", "Artist", "Unknown", None, "Example", "lyrics.ovh")
+        with patch("gui.set_lyrics_if_empty") as write, \
+             patch("gui.messagebox.askyesno", return_value=False) as confirm:
+            self.window.show_alternatives(0, [candidate])
+            dialog = next(child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel))
+            frame = dialog.winfo_children()[0]
+            candidates = next(child for child in frame.winfo_children() if isinstance(child, ttk.Treeview))
+            candidates.selection_set("0")
+            actions = frame.winfo_children()[-1]
+            next(child for child in actions.winfo_children() if child["text"] == "Use Selected Match").invoke()
+            confirm.assert_called_once()
             write.assert_not_called()
+        self.assertEqual(self.window.preview[0].lyrics, "Example")
+        self.assertEqual(str(self.window.apply_button["state"]), "normal")
+
+    def test_saving_later_alternative_preserves_other_preview_and_cannot_review_saved_song(self) -> None:
+        self.root.deiconify()
+        self.window.populate_library(self.tracks)
+        self.window.select_all()
+        self.root.update()
+        self.window.preview = [
+            Preview(self.tracks[0], "Other approved lyrics", "Match found"),
+            Preview(self.tracks[1], None, "No match"),
+        ]
+        candidate = Alternative(None, "Song 2", "Artist", "Unknown", None, "Example", "lyrics.ovh")
+        with patch("gui.set_lyrics_if_empty", return_value="UPDATED") as write, \
+             patch("gui.messagebox.askyesno", return_value=True):
+            self.window.show_alternatives(1, [candidate])
+            dialog = next(child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel))
+            frame = dialog.winfo_children()[0]
+            candidates = next(child for child in frame.winfo_children() if isinstance(child, ttk.Treeview))
+            candidates.selection_set("0")
+            actions = frame.winfo_children()[-1]
+            next(child for child in actions.winfo_children() if child["text"] == "Use Selected Match").invoke()
+            self.finish_operation()
+            write.assert_called_once_with(self.tracks[1], "Example", target_artist="")
+        self.assertEqual(self.window.preview[0].lyrics, "Other approved lyrics")
+        self.assertEqual(self.window.preview[1].status, "UPDATED")
+        self.window.results.selection_set("1")
+        self.root.update()
+        self.assertEqual(str(self.window.review_button["state"]), "disabled")
 
     def test_lyrica_search_uses_local_server(self) -> None:
         self.root.deiconify()
