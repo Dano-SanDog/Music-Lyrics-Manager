@@ -14,6 +14,7 @@ from main import (
     READ_LIBRARY_TRACKS_SCRIPT,
     READ_MISSING_TRACKS_SCRIPT,
     RECORD_SEPARATOR,
+    WRITE_LYRICS_IF_EMPTY_SCRIPT,
     AppleScriptError,
     RateLimitError,
     Track,
@@ -145,6 +146,32 @@ class ParseTracksTests(unittest.TestCase):
             set_lyrics_if_empty(track, "Example", target_artist="")
             self.assertEqual(run.call_args.args[2], "")
             self.assertEqual(run.call_args.args[-1], "Album Artist")
+
+    @unittest.skipUnless(sys.platform == "darwin", "AppleScript requires macOS")
+    def test_write_verification_accepts_music_line_endings(self) -> None:
+        verification = WRITE_LYRICS_IF_EMPTY_SCRIPT.split(
+            "        set lyrics of targetTrack to newLyrics\n", 1
+        )[1].split("    end tell\n", 1)[0]
+        verification = verification.replace("lyrics of targetTrack", "savedLyrics")
+        script = (
+            "on run argv\n"
+            "set newLyrics to item 1 of argv\n"
+            "set savedLyrics to item 2 of argv\n"
+            + verification + "end run\n"
+            + WRITE_LYRICS_IF_EMPTY_SCRIPT.split("end run\n", 1)[1]
+        )
+        for saved, expected in (
+            ("First\rSecond", "UPDATED"),
+            ("First\r\nSecond", "UPDATED"),
+            ("First\nDifferent", "NOT_SAVED"),
+            ("", "NOT_SAVED"),
+        ):
+            with self.subTest(saved=saved):
+                result = subprocess.run(
+                    ["/usr/bin/osascript", "-", "First\nSecond", saved],
+                    input=script, capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(result.stdout.strip(), expected)
 
     def test_missing_duration_never_writes(self) -> None:
         track = Track("AB12", "Song", "Artist", "Album", None)

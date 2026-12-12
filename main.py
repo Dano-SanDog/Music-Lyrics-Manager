@@ -200,11 +200,18 @@ on run argv
         if currentLyrics is not missing value and currentLyrics is not "" then return "SKIPPED"
 
         set lyrics of targetTrack to newLyrics
-        if lyrics of targetTrack is not newLyrics then return "NOT_SAVED"
+        set savedLyrics to lyrics of targetTrack
+        if savedLyrics is missing value then return "NOT_SAVED"
+        if (my normalizedLyrics(savedLyrics)) is not (my normalizedLyrics(newLyrics)) then return "NOT_SAVED"
         return "UPDATED"
     end tell
 end run
-"""
+
+on normalizedLyrics(lyricText)
+    set normalizedText to my replaceText(lyricText, return & linefeed, return)
+    return my replaceText(normalizedText, linefeed, return)
+end normalizedLyrics
+""" + TRACK_SCRIPT_HELPERS
 
 INVALID_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 

@@ -15,7 +15,7 @@ Only use lyrics you have permission to use. LRCLIB is a third-party online servi
 - Alternative versions can be searched and approved individually in the window. Their album and duration can differ, so review them carefully; approval does not write lyrics.
 - lyrics.ovh and Lyrica results do not independently verify the song's album or duration; they always require individual review.
 - Songs without a duration remain visible but are skipped because a safe match cannot be verified.
-- Music may reject or fail to retain lyric changes for some cloud-only or streaming tracks; these are reported rather than marked as updated.
+- Music may reject or fail to retain lyric changes for some cloud-only or streaming tracks; these are reported rather than marked as updated. Save verification accounts for Music changing line endings.
 - Tracks whose lyric status Music cannot read are shown as unavailable and are not searched or written.
 - Local files are matched by artist and title. Ambiguous matches are skipped rather than guessed.
 - Runs are recorded in `music_lyrics.log`.
