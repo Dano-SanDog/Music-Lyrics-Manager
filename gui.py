@@ -14,6 +14,7 @@ from typing import Callable
 from main import (
     Alternative,
     AppleScriptError,
+    INSTRUMENTAL_LYRICS,
     LyricsServiceError,
     LyricaServer,
     RateLimitError,
@@ -121,7 +122,13 @@ class LyricsWindow:
         panes.add(library_frame, weight=3)
         panes.add(result_frame, weight=2)
 
-        ttk.Label(library_frame, text="Library: artists, albums and songs").pack(anchor="w")
+        library_header = ttk.Frame(library_frame)
+        library_header.pack(fill="x")
+        ttk.Label(library_header, text="Library: artists, albums and songs").pack(side="left")
+        self.instrumental_button = ttk.Button(
+            library_header, text="Mark Instrumental", command=self.mark_instrumental
+        )
+        self.instrumental_button.pack(side="right")
         self.tree = ttk.Treeview(library_frame, columns=("artist", "album", "lyrics"), selectmode="extended")
         self.tree.heading("#0", text="Artist / Album / Song")
         self.tree.heading("artist", text="Song artist")
@@ -179,6 +186,13 @@ class LyricsWindow:
             state="normal" if (
                 not self.busy and len(selected_tracks) == 1
                 and selected_tracks[0].lyrics_state == "missing"
+            ) else "disabled"
+        )
+        self.instrumental_button.configure(
+            state="normal" if (
+                not self.busy and len(selected_tracks) == 1
+                and selected_tracks[0].lyrics_state == "missing"
+                and selected_tracks[0].duration is not None
             ) else "disabled"
         )
         self.apply_button.configure(
@@ -297,6 +311,20 @@ class LyricsWindow:
     def select_all(self) -> None:
         self.tree.selection_set(self.tree.get_children())
 
+    def mark_instrumental(self) -> None:
+        selected = tracks_for_selection(self.tracks, self.node_tracks, self.tree.selection())
+        if (
+            self.busy or len(selected) != 1
+            or selected[0].lyrics_state != "missing" or selected[0].duration is None
+        ):
+            return
+        track = selected[0]
+        self.preview = [Preview(track, INSTRUMENTAL_LYRICS, "Instrumental (manually marked)")]
+        self.show_results(self.preview)
+        self.status.set("Instrumental marked for preview. No lyrics have been changed.")
+        self.update_buttons()
+        self.start_apply()
+
     def start_transcription(self) -> None:
         selected = tracks_for_selection(self.tracks, self.node_tracks, self.tree.selection())
         if self.busy or len(selected) != 1 or selected[0].lyrics_state != "missing":
@@ -341,6 +369,7 @@ class LyricsWindow:
             self.show_results(self.preview)
             self.status.set("Transcription approved for preview. No lyrics have been changed.")
             self.update_buttons()
+            self.start_apply()
 
         actions = ttk.Frame(frame)
         actions.pack(fill="x")
@@ -381,7 +410,10 @@ class LyricsWindow:
                     logging.error("Preview failed for %s - %s: %s", track.artist, track.title, error)
                     results.append(Preview(track, None, f"Error: {error}"))
                 else:
-                    status = "Match found" if lyrics is not None else f"Skipped: {reason}"
+                    if reason == "instrumental" and lyrics is not None:
+                        status = "Instrumental (LRCLIB)"
+                    else:
+                        status = "Match found" if lyrics is not None else f"Skipped: {reason}"
                     logging.info("Preview %s - %s: %s", track.artist, track.title, status)
                     results.append(Preview(track, lyrics, status))
                 self.progress.put(f"Searching LRCLIB: {index + 1} of {len(tracks)} songs")

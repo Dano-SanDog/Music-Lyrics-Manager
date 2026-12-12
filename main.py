@@ -23,6 +23,7 @@ LOG_FILE = Path(__file__).with_name("music_lyrics.log")
 TARGET_ARTIST = "Robin Trower"
 FIELD_SEPARATOR = "\x1f"
 RECORD_SEPARATOR = "\x1e"
+INSTRUMENTAL_LYRICS = "instrumental"
 
 TRACK_SCRIPT_HELPERS = r"""
 on durationText(trackSeconds)
@@ -39,6 +40,13 @@ on safeField(fieldValue, fieldSeparator, recordSeparator)
     set valueText to my replaceText(valueText, linefeed, " ")
     return valueText
 end safeField
+
+on mediaType(mediaKind)
+    using terms from application "Music"
+        if mediaKind is music video or mediaKind is movie or mediaKind is TV show then return "video"
+    end using terms from
+    return "audio"
+end mediaType
 
 on replaceText(sourceText, searchText, replacementText)
     set oldDelimiters to AppleScript's text item delimiters
@@ -82,7 +90,9 @@ on run argv
                 set trackAlbumArtist to my safeField(album artist of trackItem, fieldSeparator, recordSeparator)
                 set trackSeconds to duration of trackItem
                 set trackDuration to my durationText(trackSeconds)
-                set outputText to outputText & trackId & fieldSeparator & trackName & fieldSeparator & trackArtist & fieldSeparator & trackAlbum & fieldSeparator & trackDuration & fieldSeparator & trackAlbumArtist & recordSeparator
+                set trackMedia to my mediaType(media kind of trackItem)
+                set trackKind to my safeField(kind of trackItem, fieldSeparator, recordSeparator)
+                set outputText to outputText & trackId & fieldSeparator & trackName & fieldSeparator & trackArtist & fieldSeparator & trackAlbum & fieldSeparator & trackDuration & fieldSeparator & trackAlbumArtist & fieldSeparator & trackMedia & fieldSeparator & trackKind & recordSeparator
             end if
         end repeat
     end tell
@@ -106,7 +116,9 @@ on run argv
         set trackAlbums to album of every track of library playlist 1
         set trackAlbumArtists to album artist of every track of library playlist 1
         set trackDurations to duration of every track of library playlist 1
-        my checkLibraryBatch(expectedCount, {libraryTracks, trackIds, trackNames, trackArtists, trackAlbums, trackAlbumArtists, trackDurations})
+        set trackMediaKinds to media kind of every track of library playlist 1
+        set trackKinds to kind of every track of library playlist 1
+        my checkLibraryBatch(expectedCount, {libraryTracks, trackIds, trackNames, trackArtists, trackAlbums, trackAlbumArtists, trackDurations, trackMediaKinds, trackKinds})
 
         repeat with trackIndex from 1 to expectedCount
             set trackItem to item trackIndex of libraryTracks
@@ -138,7 +150,9 @@ on run argv
             set trackAlbum to my safeField(item trackIndex of trackAlbums, fieldSeparator, recordSeparator)
             set trackAlbumArtist to my safeField(item trackIndex of trackAlbumArtists, fieldSeparator, recordSeparator)
             set trackDuration to my durationText(item trackIndex of trackDurations)
-            set end of outputRecords to (my safeField(trackId, fieldSeparator, recordSeparator)) & fieldSeparator & trackName & fieldSeparator & trackArtist & fieldSeparator & trackAlbum & fieldSeparator & trackDuration & fieldSeparator & trackAlbumArtist & fieldSeparator & lyricsState & fieldSeparator & lyricsError
+            set trackMedia to my mediaType(item trackIndex of trackMediaKinds)
+            set trackKind to my safeField(item trackIndex of trackKinds, fieldSeparator, recordSeparator)
+            set end of outputRecords to (my safeField(trackId, fieldSeparator, recordSeparator)) & fieldSeparator & trackName & fieldSeparator & trackArtist & fieldSeparator & trackAlbum & fieldSeparator & trackDuration & fieldSeparator & trackAlbumArtist & fieldSeparator & lyricsState & fieldSeparator & lyricsError & fieldSeparator & trackMedia & fieldSeparator & trackKind
         end repeat
         if (count of tracks of library playlist 1) is not expectedCount or (persistent ID of every track of library playlist 1) is not trackIds then error "Music's library changed during loading. Please load it again."
     end tell
@@ -247,14 +261,17 @@ def safe_filename_component(value: str) -> str:
     return INVALID_FILENAME_CHARS.sub("_", value).strip().rstrip(".")
 
 
-def parse_tracks(output: str, include_lyrics_state: bool = False) -> list[Track]:
+def parse_tracks(
+    output: str, include_lyrics_state: bool = False, include_media_metadata: bool = False
+) -> list[Track]:
     tracks: list[Track] = []
     seen_ids: set[str] = set()
     for record in output.rstrip("\n").split(RECORD_SEPARATOR):
         if not record:
             continue
         fields = record.split(FIELD_SEPARATOR)
-        if len(fields) != (8 if include_lyrics_state else 6):
+        expected_fields = (8 if include_lyrics_state else 6) + (2 if include_media_metadata else 0)
+        if len(fields) != expected_fields:
             raise AppleScriptError("Music returned track data in an unexpected format.")
         if include_lyrics_state:
             if not fields[0] or fields[0] in seen_ids:
@@ -264,6 +281,16 @@ def parse_tracks(output: str, include_lyrics_state: bool = False) -> list[Track]
             track_duration = int(fields[4]) if fields[4] else None
         except ValueError as error:
             raise AppleScriptError("Music returned an invalid track duration.") from error
+        if include_media_metadata:
+            media_type, file_kind = fields[-2:]
+            if media_type not in ("audio", "video"):
+                raise AppleScriptError("Music returned an invalid media type.")
+            if (
+                media_type == "video"
+                or re.search(r"\b(?:video|pdf)\b", file_kind, re.IGNORECASE)
+                or re.match(r"\s*digital\s+booklet\b", fields[1], re.IGNORECASE)
+            ):
+                continue
         if include_lyrics_state:
             state = fields[6]
             if state not in ("missing", "present", "unavailable"):
@@ -294,11 +321,16 @@ def run_applescript(script: str, *arguments: str) -> str:
 
 
 def scan_missing_tracks(target_artist: str = TARGET_ARTIST) -> list[Track]:
-    return parse_tracks(run_applescript(READ_MISSING_TRACKS_SCRIPT, target_artist))
+    return parse_tracks(
+        run_applescript(READ_MISSING_TRACKS_SCRIPT, target_artist), include_media_metadata=True
+    )
 
 
 def scan_library_tracks() -> list[Track]:
-    tracks = parse_tracks(run_applescript(READ_LIBRARY_TRACKS_SCRIPT), include_lyrics_state=True)
+    tracks = parse_tracks(
+        run_applescript(READ_LIBRARY_TRACKS_SCRIPT),
+        include_lyrics_state=True, include_media_metadata=True,
+    )
     for track in tracks:
         if track.lyrics_state == "unavailable":
             logging.warning("Could not read lyrics for %s - %s: %s", track.artist, track.title, track.lyrics_error)
@@ -409,7 +441,7 @@ def fetch_lrclib_lyrics(track: Track) -> tuple[str | None, str]:
     if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or abs(duration - track.duration) > 2:
         return None, "LRCLIB duration does not match"
     if record.get("instrumental") is True:
-        return None, "LRCLIB marks this track as instrumental"
+        return INSTRUMENTAL_LYRICS, "instrumental"
     if record.get("instrumental") is not False:
         raise LyricsServiceError("LRCLIB returned an invalid instrumental flag.")
     lyrics = record.get("plainLyrics")
@@ -661,8 +693,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     logging.info("Skipped %s - %s: %s", track.artist, track.title, reason)
                     continue
                 if not args.apply:
-                    print(f"PREVIEW: LRCLIB match for {track.artist} - {track.title} ({track.album})")
-                    logging.info("Previewed LRCLIB match: %s - %s (%s)", track.artist, track.title, track.album)
+                    match_type = "instrumental (LRCLIB)" if reason == "instrumental" else "LRCLIB match"
+                    print(f"PREVIEW: {match_type} for {track.artist} - {track.title} ({track.album})")
+                    logging.info("Previewed %s: %s - %s (%s)", match_type, track.artist, track.title, track.album)
                     continue
                 result = set_lyrics_if_empty(track, lyrics)
                 print(f"{result}: {track.artist} - {track.title}")

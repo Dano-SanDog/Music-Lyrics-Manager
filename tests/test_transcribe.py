@@ -1,10 +1,11 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from subprocess import CompletedProcess
+from unittest.mock import MagicMock, patch
 
 from main import AppleScriptError, Track
-from transcribe import local_track_path, transcribe_track
+from transcribe import local_track_path, transcribe_audio, transcribe_track
 
 
 class TranscriptionTests(unittest.TestCase):
@@ -31,6 +32,29 @@ class TranscriptionTests(unittest.TestCase):
             with self.assertRaisesRegex(AppleScriptError, "valid duration"):
                 local_track_path(track)
             script.assert_not_called()
+
+    def test_transcription_breaks_sentences_into_lines(self) -> None:
+        result = {"text": 'First sentence. Second sentence! "Third sentence?" Fourth sentence.'}
+        whisper = MagicMock()
+        whisper.transcribe.return_value = result
+        modules = {"imageio_ffmpeg": MagicMock(), "mlx_whisper": whisper, "numpy": MagicMock()}
+        with patch.dict("sys.modules", modules), \
+             patch("transcribe.subprocess.run", return_value=CompletedProcess([], 0, b"\x00\x00", b"")):
+            self.assertEqual(
+                transcribe_audio(Path("/tmp/example.m4a")),
+                'First sentence.\nSecond sentence!\n"Third sentence?"\nFourth sentence.',
+            )
+
+    def test_unpunctuated_transcript_uses_segments_without_changing_words(self) -> None:
+        whisper = MagicMock()
+        whisper.transcribe.return_value = {
+            "text": "one line another line",
+            "segments": [{"text": " one line"}, {"text": " another line"}],
+        }
+        modules = {"imageio_ffmpeg": MagicMock(), "mlx_whisper": whisper, "numpy": MagicMock()}
+        with patch.dict("sys.modules", modules), \
+             patch("transcribe.subprocess.run", return_value=CompletedProcess([], 0, b"\x00\x00", b"")):
+            self.assertEqual(transcribe_audio(Path("/tmp/example.m4a")), "one line\nanother line")
 
     def test_transcription_rejects_audio_changed_during_processing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

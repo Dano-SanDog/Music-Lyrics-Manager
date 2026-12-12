@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -79,7 +80,19 @@ def transcribe_audio(path: Path) -> str:
     text = transcription.get("text")
     if not isinstance(text, str) or not text.strip() or "\x00" in text:
         raise RuntimeError("Whisper returned no usable transcript.")
-    return text.strip()
+    text = text.strip()
+    formatted = re.sub(r'([.!?]["\u201d\u2019]*)[ \t]+(?=\S)', r"\1\n", text)
+    segments = transcription.get("segments")
+    if "\n" not in formatted and isinstance(segments, list):
+        parts = [
+            segment["text"].strip()
+            for segment in segments
+            if isinstance(segment, dict) and isinstance(segment.get("text"), str)
+            and segment["text"].strip()
+        ]
+        if len(parts) > 1 and " ".join(" ".join(parts).split()) == " ".join(text.split()):
+            return "\n".join(parts)
+    return formatted
 
 
 def transcribe_track(track: Track) -> str:

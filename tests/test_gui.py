@@ -121,6 +121,60 @@ class WindowTests(unittest.TestCase):
             fetch.assert_called_once_with(tracks[0])
         self.assertEqual(len(self.window.preview), 1)
 
+    def test_lrclib_instrumental_is_visible_in_preview_and_requires_confirmation(self) -> None:
+        self.window.populate_library([self.tracks[0]])
+        self.window.select_all()
+        self.root.update()
+        with patch("gui.fetch_lrclib_lyrics", return_value=("instrumental", "instrumental")), \
+             patch("gui.set_lyrics_if_empty", return_value="UPDATED") as write, \
+             patch("gui.messagebox.askyesno", return_value=True):
+            self.window.start_preview()
+            self.finish_operation()
+            self.assertEqual(self.window.preview[0].status, "Instrumental (LRCLIB)")
+            write.assert_not_called()
+            self.window.start_apply()
+            self.finish_operation()
+            write.assert_called_once_with(self.tracks[0], "instrumental", target_artist="")
+
+    def test_manually_mark_one_song_as_instrumental(self) -> None:
+        tracks = [
+            self.tracks[0],
+            Track("2", "Song 2", "Artist", "Other Album", 210, "Album Artist", "present"),
+        ]
+        self.window.populate_library(tracks)
+        self.window.select_all()
+        self.root.update()
+        self.assertEqual(str(self.window.instrumental_button["state"]), "disabled")
+        artist = self.window.tree.get_children()[0]
+        album = self.window.tree.get_children(artist)[0]
+        self.window.tree.selection_set(album)
+        self.root.update()
+        self.assertEqual(str(self.window.instrumental_button["state"]), "normal")
+        with patch("gui.messagebox.askyesno", side_effect=[False, True]) as confirm, \
+             patch("gui.set_lyrics_if_empty", return_value="UPDATED") as write:
+            self.window.instrumental_button.invoke()
+            write.assert_not_called()
+            self.assertEqual(self.window.preview[0].lyrics, "instrumental")
+            self.assertEqual(self.window.preview[0].status, "Instrumental (manually marked)")
+            self.window.start_apply()
+            self.finish_operation()
+            self.assertEqual(confirm.call_count, 2)
+            write.assert_called_once_with(tracks[0], "instrumental", target_artist="")
+
+    def test_manual_instrumental_excludes_existing_lyrics_and_unknown_duration(self) -> None:
+        for track in (
+            Track("1", "Song", "Artist", "Album", 200, lyrics_state="present"),
+            Track("1", "Song", "Artist", "Album", None),
+        ):
+            with self.subTest(track=track):
+                self.window.populate_library([track])
+                self.window.select_all()
+                self.root.update()
+                self.assertEqual(str(self.window.instrumental_button["state"]), "disabled")
+                with patch("gui.set_lyrics_if_empty") as write:
+                    self.window.mark_instrumental()
+                    write.assert_not_called()
+
     def test_missing_filter_shows_only_missing_tracks_and_toggles_back(self) -> None:
         tracks = [
             self.tracks[0],
@@ -189,9 +243,6 @@ class WindowTests(unittest.TestCase):
             actions = frame.winfo_children()[-1]
             approve = next(child for child in actions.winfo_children() if child["text"] == "Use These Lyrics")
             approve.invoke()
-            write.assert_not_called()
-            self.assertEqual(self.window.preview[0].lyrics, "Reviewed words")
-            self.window.start_apply()
             self.finish_operation()
             write.assert_called_once_with(self.tracks[0], "Reviewed words", target_artist="")
 
@@ -209,6 +260,25 @@ class WindowTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(str(self.window.transcribe_button["state"]), "normal")
 
+    def test_declining_transcription_save_keeps_reviewed_preview(self) -> None:
+        self.root.deiconify()
+        self.window.populate_library([self.tracks[0]])
+        self.window.select_all()
+        self.root.update()
+        with patch("gui.transcribe_track", return_value="Draft words"), \
+             patch("gui.set_lyrics_if_empty") as write, \
+             patch("gui.messagebox.askyesno", return_value=False) as confirm:
+            self.window.transcribe_button.invoke()
+            self.finish_operation()
+            dialog = next(child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel))
+            frame = dialog.winfo_children()[0]
+            actions = frame.winfo_children()[-1]
+            approve = next(child for child in actions.winfo_children() if child["text"] == "Use These Lyrics")
+            approve.invoke()
+            confirm.assert_called_once()
+            write.assert_not_called()
+            self.assertEqual(self.window.preview[0].lyrics, "Draft words")
+
     def test_toolbar_buttons_fit_minimum_window_width(self) -> None:
         self.root.geometry("700x500")
         self.root.deiconify()
@@ -216,7 +286,7 @@ class WindowTests(unittest.TestCase):
         for button in (
             self.window.load_button, self.window.all_button, self.window.missing_button,
             self.window.preview_button, self.window.apply_button, self.window.cancel_button,
-            self.window.transcribe_button,
+            self.window.transcribe_button, self.window.instrumental_button,
         ):
             with self.subTest(button=button["text"]):
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())

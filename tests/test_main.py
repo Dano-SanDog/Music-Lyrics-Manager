@@ -24,6 +24,7 @@ from main import (
     main,
     normalized_key,
     parse_tracks,
+    scan_library_tracks,
     scan_missing_tracks,
     safe_filename_component,
     set_lyrics_if_empty,
@@ -107,6 +108,37 @@ class ParseTracksTests(unittest.TestCase):
             self.assertEqual(scan_missing_tracks(), [])
             self.assertEqual(run.call_args.args[1], "Robin Trower")
 
+    def test_scans_exclude_music_videos_and_digital_booklets(self) -> None:
+        for library in (False, True):
+            with self.subTest(library=library):
+                base_rows = [
+                    ("1", "Song", "Artist", "Album", "240", ""),
+                    ("2", "Clip", "Artist", "Album", "240", ""),
+                    ("3", "Digital Booklet - Album", "Artist", "Album", "", ""),
+                    ("4", "Cover", "Artist", "Album", "", ""),
+                    ("5", "Digital Booklet Cover", "Artist", "Album", "", ""),
+                    ("6", "Video Games", "Artist", "Album", "200", ""),
+                ]
+                media = [("audio", "AAC audio file"), ("video", "MPEG-4 video file"),
+                         ("audio", "PDF document"), ("audio", "PDF document"),
+                         ("audio", "Unknown"), ("audio", "AAC audio file")]
+                rows = [
+                    base + (("missing", "") if library else ()) + metadata
+                    for base, metadata in zip(base_rows, media)
+                ]
+                raw = RECORD_SEPARATOR.join(FIELD_SEPARATOR.join(row) for row in rows)
+                with patch("main.run_applescript", return_value=raw):
+                    tracks = scan_library_tracks() if library else scan_missing_tracks()
+                self.assertEqual([track.persistent_id for track in tracks], ["1", "6"])
+
+    def test_scan_rejects_invalid_media_metadata(self) -> None:
+        row = FIELD_SEPARATOR.join(
+            ("1", "Song", "Artist", "Album", "240", "", "missing", "", "invalid", "AAC")
+        )
+        with patch("main.run_applescript", return_value=row):
+            with self.assertRaisesRegex(AppleScriptError, "invalid media type"):
+                scan_library_tracks()
+
     def test_write_scope_can_be_explicitly_broadened(self) -> None:
         track = Track("AB12", "Song", "Artist", "Album", 240, "Album Artist")
         with patch("main.run_applescript", return_value="UPDATED") as run:
@@ -187,11 +219,27 @@ class LrclibTests(unittest.TestCase):
                     self.assertIsNone(lyrics)
                     self.assertIn("does not match", reason)
 
-    def test_skips_instrumental_and_missing_plain_lyrics(self) -> None:
-        for changes in ({"instrumental": True}, {"plainLyrics": None}):
-            with self.subTest(changes=changes):
-                with patch("main.urllib.request.urlopen", return_value=self.response(self.record | changes)):
-                    self.assertIsNone(fetch_lrclib_lyrics(self.track)[0])
+    def test_exact_instrumental_match_returns_marker(self) -> None:
+        record = self.record | {"instrumental": True, "plainLyrics": None}
+        with patch("main.urllib.request.urlopen", return_value=self.response(record)):
+            self.assertEqual(fetch_lrclib_lyrics(self.track), ("instrumental", "instrumental"))
+        with patch("main.urllib.request.urlopen", return_value=self.response(record | {"albumName": "Other"})):
+            self.assertIsNone(fetch_lrclib_lyrics(self.track)[0])
+
+    def test_missing_plain_lyrics_is_not_assumed_instrumental(self) -> None:
+        with patch("main.urllib.request.urlopen", return_value=self.response(self.record | {"plainLyrics": None})):
+            self.assertEqual(fetch_lrclib_lyrics(self.track), (None, "no plain lyrics available"))
+
+    def test_cli_previews_and_applies_instrumental_marker(self) -> None:
+        with patch("main.scan_missing_tracks", return_value=[self.track]), \
+             patch("main.request_lrclib", return_value=self.record | {"instrumental": True}), \
+             patch("main.set_lyrics_if_empty", return_value="UPDATED") as write, \
+             patch("main.configure_logging"), patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(main(["--lrclib"]), 0)
+            self.assertIn("instrumental (LRCLIB)", stdout.getvalue())
+            write.assert_not_called()
+            self.assertEqual(main(["--lrclib", "--apply"]), 0)
+            write.assert_called_once_with(self.track, "instrumental")
 
     def test_rate_limit_stops_lookup(self) -> None:
         error = urllib.error.HTTPError("https://lrclib.net", 429, "Too Many Requests", {"Retry-After": "30"}, None)
