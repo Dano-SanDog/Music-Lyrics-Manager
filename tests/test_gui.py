@@ -1,3 +1,4 @@
+import gc
 import time
 import tkinter as tk
 import unittest
@@ -32,6 +33,9 @@ class WindowTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.window.executor.shutdown(wait=True)
         self.root.destroy()
+        del self.window, self.root
+        # Tk objects must be finalized on the main thread, not a later worker thread.
+        gc.collect()
 
     def finish_operation(self) -> None:
         deadline = time.monotonic() + 5
@@ -60,6 +64,57 @@ class WindowTests(unittest.TestCase):
             self.window.start_apply()
             self.finish_operation()
             write.assert_called_once_with(self.tracks[0], "Example text", target_artist="")
+
+    def test_selecting_results_shows_only_their_lyrics_without_writing(self) -> None:
+        self.root.deiconify()
+        tracks = self.tracks + [Track("3", "Song 3", "Artist", "Album", 220, "Album Artist")]
+        self.window.populate_library(tracks)
+        self.window.select_all()
+        self.root.update()
+        responses = {
+            "1": ("First line\nSecond line", "matched"),
+            "2": ("Different lyrics", "matched"),
+            "3": (None, "no LRCLIB match"),
+        }
+        with patch("gui.fetch_lrclib_lyrics", side_effect=lambda track: responses[track.persistent_id]), \
+             patch("gui.set_lyrics_if_empty") as write:
+            self.window.start_preview()
+            self.finish_operation()
+            for track_id, expected in (("1", "First line\nSecond line"), ("2", "Different lyrics"), ("3", "")):
+                index = next(
+                    index for index, item in enumerate(self.window.preview)
+                    if item.track.persistent_id == track_id
+                )
+                self.window.results.selection_set(str(index))
+                self.root.update()
+                self.assertEqual(self.window.lyrics_preview.get("1.0", "end-1c"), expected)
+                self.assertEqual(str(self.window.lyrics_preview["state"]), "disabled")
+            write.assert_not_called()
+            self.assertEqual(str(self.window.apply_button["state"]), "normal")
+
+            index = next(index for index, item in enumerate(self.window.preview) if item.lyrics is not None)
+            self.window.results.selection_set(str(index))
+            self.root.update()
+            self.window.clear_preview()
+            self.assertEqual(self.window.lyrics_preview.get("1.0", "end-1c"), "")
+
+    def test_applying_preview_clears_displayed_lyrics(self) -> None:
+        self.root.deiconify()
+        self.window.populate_library([self.tracks[0]])
+        self.window.select_all()
+        self.root.update()
+        with patch("gui.fetch_lrclib_lyrics", return_value=("Example text", "matched")), \
+             patch("gui.set_lyrics_if_empty", return_value="UPDATED"), \
+             patch("gui.messagebox.askyesno", return_value=True):
+            self.window.start_preview()
+            self.finish_operation()
+            self.window.results.selection_set("0")
+            self.root.update()
+            self.assertEqual(self.window.lyrics_preview.get("1.0", "end-1c"), "Example text")
+            self.window.start_apply()
+            self.assertEqual(self.window.lyrics_preview.get("1.0", "end-1c"), "")
+            self.finish_operation()
+            self.assertEqual(self.window.lyrics_preview.get("1.0", "end-1c"), "")
 
     def test_changing_selection_discards_preview(self) -> None:
         self.window.populate_library(self.tracks)
@@ -292,6 +347,12 @@ class WindowTests(unittest.TestCase):
         ):
             with self.subTest(button=button["text"]):
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+        self.assertGreater(self.window.results.winfo_height(), 30)
+        self.assertGreater(self.window.lyrics_preview.winfo_height(), 30)
+        self.assertLessEqual(
+            self.window.lyrics_preview.winfo_rooty() + self.window.lyrics_preview.winfo_height(),
+            self.root.winfo_rooty() + self.root.winfo_height(),
+        )
 
     def test_write_not_retained_by_music_is_not_reported_as_updated(self) -> None:
         self.window.populate_library(self.tracks)

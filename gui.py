@@ -121,8 +121,10 @@ class LyricsWindow:
         panes.pack(fill="both", expand=True)
         library_frame = ttk.Frame(panes)
         result_frame = ttk.Frame(panes)
+        lyrics_frame = ttk.Frame(panes)
         panes.add(library_frame, weight=3)
         panes.add(result_frame, weight=2)
+        panes.add(lyrics_frame, weight=2)
 
         library_header = ttk.Frame(library_frame)
         library_header.pack(fill="x")
@@ -131,7 +133,9 @@ class LyricsWindow:
             library_header, text="Mark Instrumental", command=self.mark_instrumental
         )
         self.instrumental_button.pack(side="right")
-        self.tree = ttk.Treeview(library_frame, columns=("artist", "album", "lyrics"), selectmode="extended")
+        self.tree = ttk.Treeview(
+            library_frame, columns=("artist", "album", "lyrics"), selectmode="extended", height=4
+        )
         self.tree.heading("#0", text="Artist / Album / Song")
         self.tree.heading("artist", text="Song artist")
         self.tree.heading("album", text="Album")
@@ -160,7 +164,8 @@ class LyricsWindow:
         )
         self.review_button.pack(side="right")
         self.results = ttk.Treeview(
-            result_frame, columns=("song", "artist", "album", "status"), show="headings", selectmode="browse"
+            result_frame, columns=("song", "artist", "album", "status"),
+            show="headings", selectmode="browse", height=3,
         )
         for column, title, width in (
             ("song", "Song", 240), ("artist", "Artist", 180),
@@ -172,7 +177,16 @@ class LyricsWindow:
         self.results.configure(yscrollcommand=result_scroll.set)
         result_scroll.pack(side="right", fill="y")
         self.results.pack(fill="both", expand=True)
-        self.results.bind("<<TreeviewSelect>>", lambda _event: self.update_buttons())
+        self.results.bind("<<TreeviewSelect>>", self.result_selection_changed)
+
+        ttk.Label(lyrics_frame, text="Lyrics for selected result (read-only)").pack(anchor="w", pady=(8, 0))
+        lyrics_scroll = ttk.Scrollbar(lyrics_frame, orient="vertical")
+        self.lyrics_preview = tk.Text(
+            lyrics_frame, height=4, wrap="word", state="disabled", yscrollcommand=lyrics_scroll.set
+        )
+        lyrics_scroll.configure(command=self.lyrics_preview.yview)
+        lyrics_scroll.pack(side="right", fill="y")
+        self.lyrics_preview.pack(fill="both", expand=True)
         self.update_buttons()
         root.after(100, self.poll_events)
 
@@ -216,7 +230,25 @@ class LyricsWindow:
     def clear_preview(self) -> None:
         self.preview = []
         self.results.delete(*self.results.get_children())
+        self.show_selected_lyrics()
         self.update_buttons()
+
+    def result_selection_changed(self, _event: tk.Event) -> None:
+        self.show_selected_lyrics()
+        self.update_buttons()
+
+    def show_selected_lyrics(self) -> None:
+        selected = self.results.selection()
+        lyrics = None
+        if selected and selected[0].isdigit():
+            index = int(selected[0])
+            if index < len(self.preview):
+                lyrics = self.preview[index].lyrics
+        self.lyrics_preview.configure(state="normal")
+        self.lyrics_preview.delete("1.0", "end")
+        if lyrics is not None:
+            self.lyrics_preview.insert("1.0", lyrics)
+        self.lyrics_preview.configure(state="disabled")
 
     def selection_changed(self, _event: tk.Event) -> None:
         selection = self.tree.selection()
@@ -459,6 +491,7 @@ class LyricsWindow:
 
     def show_results(self, results: list[Preview]) -> None:
         self.results.delete(*self.results.get_children())
+        self.show_selected_lyrics()
         for index, item in enumerate(results):
             self.results.insert("", "end", iid=str(index), values=(
                 item.track.title, item.track.artist, item.track.album, item.status
@@ -647,6 +680,7 @@ class LyricsWindow:
         self.status.set(f"Adding lyrics to {len(matches)} songs...")
         if index is None:
             self.preview = []
+            self.show_selected_lyrics()
 
         def apply_tracks() -> WorkResult:
             results: list[Preview] = []
@@ -702,7 +736,8 @@ class LyricsWindow:
                     self.preview = result.previews
                     count = sum(item.lyrics is not None for item in self.preview)
                     self.status.set(
-                        f"Preview complete: {count} matches. Select a skipped song to find alternatives."
+                        f"Preview complete: {count} matches. Select a result to see its lyrics, "
+                        "or a skipped song to find alternatives."
                     )
             elif self.operation == "alternatives":
                 result = future.result()
